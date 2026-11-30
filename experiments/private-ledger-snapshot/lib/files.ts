@@ -1,13 +1,18 @@
-import { constants, openSync, closeSync, fstatSync, readSync, writeFileSync, mkdirSync, linkSync, unlinkSync } from "node:fs";
+import { constants, openSync, closeSync, lstatSync, fstatSync, readSync, writeFileSync, mkdirSync, linkSync, unlinkSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { dirname, join } from "node:path";
 
 export function readBytes(path: string, maximumBytes: number): Buffer {
   let fd: number | undefined;
   try {
-    fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-    const stat = fstatSync(fd);
-    if (!stat.isFile() || stat.size > maximumBytes) throw new Error();
+    const before = lstatSync(path, { bigint: true });
+    if (!before.isFile()) throw new Error();
+    fd = openSync(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
+    const stat = fstatSync(fd, { bigint: true });
+    const after = lstatSync(path, { bigint: true });
+    if (!stat.isFile() || !after.isFile() || stat.size > BigInt(maximumBytes)
+      || before.dev !== stat.dev || before.ino !== stat.ino
+      || after.dev !== stat.dev || after.ino !== stat.ino) throw new Error();
     const bytes = Buffer.alloc(maximumBytes + 1);
     let length = 0;
     while (length < bytes.length) {

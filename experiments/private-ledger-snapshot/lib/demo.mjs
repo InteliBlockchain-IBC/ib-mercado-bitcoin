@@ -9,6 +9,7 @@ import { captureLedgerSnapshot } from "../../../src/lib/domain/private-snapshot-
 import { publicSnapshot, expectedPublicInputs } from "../../../src/lib/domain/private-snapshot.ts";
 import { writeJsonExclusive } from "./files.ts";
 import { proveSnapshot } from "./proof.mjs";
+import { childEnvironment } from "../../../src/lib/server/child-environment.ts";
 
 const CLI = fileURLToPath(new URL("../scripts/cli.mjs", import.meta.url));
 
@@ -37,7 +38,7 @@ function independentCheck(directory, label, proof, expected, shouldAccept) {
   writeJsonExclusive(proofPath, proof);
   writeJsonExclusive(expectedPath, expected);
   const result = spawnSync(process.execPath, [CLI, "verify", "--proof", proofPath, "--expected", expectedPath], {
-    env: { PATH: process.env.PATH, HOME: process.env.HOME, TMPDIR: process.env.TMPDIR ?? "/tmp" },
+    env: childEnvironment(), windowsHide: true,
     encoding: "utf8", timeout: 60_000, maxBuffer: 64 * 1024,
   });
   // Falha operacional (2), crash ou timeout nunca contam como rejeição criptográfica.

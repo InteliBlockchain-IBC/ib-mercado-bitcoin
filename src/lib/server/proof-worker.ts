@@ -2,6 +2,7 @@ import { spawn } from "node:child_process";
 import { resolve } from "node:path";
 import { BridgeError } from "../domain/money.ts";
 import type { ExpectedSnapshot, PrivateSnapshot } from "../domain/private-snapshot.ts";
+import { childEnvironment } from "./child-environment.ts";
 
 export type ProofWork =
   | { operation: "prove"; snapshot: PrivateSnapshot }
@@ -16,7 +17,7 @@ export const runProofWorker: ProofRunner = async (input, signal) => {
   const grouped = process.platform !== "win32";
   const child = spawn(process.execPath, [resolve("experiments/private-ledger-snapshot/scripts/web-worker.mjs")], {
     cwd: process.cwd(), detached: grouped, stdio: ["pipe", "ignore", "ignore", "pipe"],
-    env: { PATH: process.env.PATH, HOME: process.env.HOME, TMPDIR: process.env.TMPDIR ?? "/tmp", NODE_ENV: "production" },
+    env: { ...childEnvironment(), NODE_ENV: "production" }, windowsHide: true,
   });
   let output = Buffer.alloc(0);
   let failed = false;

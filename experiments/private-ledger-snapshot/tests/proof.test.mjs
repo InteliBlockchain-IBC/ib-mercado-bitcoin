@@ -10,6 +10,7 @@ import { captureLedgerSnapshot } from "../../../src/lib/domain/private-snapshot-
 import { publicSnapshot, expectedPublicInputs } from "../../../src/lib/domain/private-snapshot.ts";
 import { proveSnapshot, verifySnapshotProof } from "../lib/proof.mjs";
 import { readJson, writeJsonExclusive } from "../lib/files.ts";
+import { childEnvironment } from "../../../src/lib/server/child-environment.ts";
 
 const cli = fileURLToPath(new URL("../scripts/cli.mjs", import.meta.url));
 
@@ -35,11 +36,11 @@ test("proves an actual reserved ledger snapshot and independently rejects altere
 
     const exported = join(dir, "exported");
     const cliEnv = {
-      PATH: process.env.PATH, HOME: process.env.HOME, TMPDIR: "/tmp",
+      ...childEnvironment(),
       ...(process.env.NODE_V8_COVERAGE ? { NODE_V8_COVERAGE: process.env.NODE_V8_COVERAGE } : {}),
     };
     const exportResult = spawnSync(process.execPath, [cli, "export", "--database", path, "--account-id", accountId, "--out", exported], {
-      env: cliEnv, encoding: "utf8", timeout: 15_000,
+      env: cliEnv, windowsHide: true, encoding: "utf8", timeout: 15_000,
     });
     assert.equal(exportResult.status, 0, exportResult.stderr);
     const exportedSnapshot = readJson(join(exported, "snapshot.private.json"), 8_192);
@@ -48,7 +49,7 @@ test("proves an actual reserved ledger snapshot and independently rejects altere
     assert.deepEqual(ledger.state(accountId), before);
     const exportedProofPath = join(dir, "exported.proof.json");
     const proveResult = spawnSync(process.execPath, [cli, "prove", "--snapshot", join(exported, "snapshot.private.json"), "--out", exportedProofPath], {
-      env: cliEnv, encoding: "utf8", timeout: 60_000,
+      env: cliEnv, windowsHide: true, encoding: "utf8", timeout: 60_000,
     });
     assert.equal(proveResult.status, 0, proveResult.stderr);
     assert.equal(await verifySnapshotProof(readJson(exportedProofPath, 32_768), exportedExpected), true);
@@ -58,7 +59,7 @@ test("proves an actual reserved ledger snapshot and independently rejects altere
     writeJsonExclusive(proofPath, proof);
     writeJsonExclusive(expectedPath, expected);
     const result = spawnSync(process.execPath, [cli, "verify", "--proof", proofPath, "--expected", expectedPath], {
-      env: cliEnv, encoding: "utf8", timeout: 60_000,
+      env: cliEnv, windowsHide: true, encoding: "utf8", timeout: 60_000,
     });
     assert.equal(result.status, 0, result.stderr);
     assert.match(result.stdout, /PROOF_VALID/);
@@ -74,14 +75,14 @@ test("proves an actual reserved ledger snapshot and independently rejects altere
     const damagedPath = join(dir, "damaged.proof.json");
     writeJsonExclusive(damagedPath, { ...proof, proof: damaged.toString("base64") });
     const rejected = spawnSync(process.execPath, [cli, "verify", "--proof", damagedPath, "--expected", expectedPath], {
-      env: cliEnv, encoding: "utf8", timeout: 60_000,
+      env: cliEnv, windowsHide: true, encoding: "utf8", timeout: 60_000,
     });
     assert.equal(rejected.status, 1, rejected.stderr);
     assert.match(rejected.stdout, /PROOF_INVALID/);
     const mismatchedPath = join(dir, "mismatched.expected.json");
     writeJsonExclusive(mismatchedPath, { ...expected, totalMicros: "9999999999" });
     const mismatched = spawnSync(process.execPath, [cli, "verify", "--proof", proofPath, "--expected", mismatchedPath], {
-      env: cliEnv, encoding: "utf8", timeout: 60_000,
+      env: cliEnv, windowsHide: true, encoding: "utf8", timeout: 60_000,
     });
     assert.equal(mismatched.status, 1);
     assert.match(mismatched.stderr, /PROOF_INVALID/);
@@ -95,9 +96,9 @@ test("proves an actual reserved ledger snapshot and independently rejects altere
 test("demonstrates five separate-process decisions without treating an unavailable verifier as rejection", { timeout: 120_000 }, () => {
   const result = spawnSync(process.execPath, [cli, "demo"], {
     env: {
-      PATH: process.env.PATH, HOME: process.env.HOME, TMPDIR: "/tmp",
+      ...childEnvironment(),
       ...(process.env.NODE_V8_COVERAGE ? { NODE_V8_COVERAGE: process.env.NODE_V8_COVERAGE } : {}),
-    }, encoding: "utf8", timeout: 120_000,
+    }, windowsHide: true, encoding: "utf8", timeout: 120_000,
   });
   assert.equal(result.status, 0, result.stderr);
   const summary = JSON.parse(result.stdout.slice(result.stdout.indexOf("{")));

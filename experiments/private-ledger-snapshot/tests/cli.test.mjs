@@ -5,14 +5,15 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
+import { childEnvironment } from "../../../src/lib/server/child-environment.ts";
 const cli = fileURLToPath(new URL("../scripts/cli.mjs", import.meta.url));
 
 function run(args) {
   return spawnSync(process.execPath, [cli, ...args], {
     env: {
-      PATH: process.env.PATH, HOME: process.env.HOME, TMPDIR: "/tmp",
+      ...childEnvironment(),
       ...(process.env.NODE_V8_COVERAGE ? { NODE_V8_COVERAGE: process.env.NODE_V8_COVERAGE } : {}),
-    }, encoding: "utf8", timeout: 15_000,
+    }, windowsHide: true, encoding: "utf8", timeout: 15_000,
   });
 }
 
