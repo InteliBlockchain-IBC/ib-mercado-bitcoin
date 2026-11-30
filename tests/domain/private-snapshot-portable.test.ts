@@ -42,3 +42,8 @@ test("checkout CRLF do Windows preserva os mesmos pins de texto", () => {
   }
   expect(readPinnedCircuit(artifact, source).bytecode).toBe(readPinnedCircuit().bytecode);
 });
+
+test("artefato distribuído contém apenas ABI e bytecode, sem metadados do computador de compilação", () => {
+  const artifact = JSON.parse(readFileSync(join(ROOT, "release/circuit.json"), "utf8"));
+  expect(Object.keys(artifact).sort()).toEqual(["abi", "bytecode"]);
+});
