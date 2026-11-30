@@ -7,6 +7,7 @@ import { getPrivyAuthClient, getSmartAccountDeriver, resolveLinkedSmartAccount }
 import { FixedWindowRateLimiter, proxyJsonRpc, RPC_BODY_LIMIT_BYTES, rpcCallCount } from "../../../lib/server/rpc-proxy.ts";
 import { stateEventStream } from "../../../lib/server/sse.ts";
 import { parseSignedUserOperation } from "../../../lib/chain/smart-account.ts";
+import { snapshotProofService } from "../../../lib/server/snapshot-proof.ts";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -73,6 +74,9 @@ export async function POST(request: Request): Promise<Response> {
     }
     const accountId = ledger.accountForSession(token);
     if (!accountId) throw new BridgeError("UNAUTHORIZED", "Entre na conta de demonstração para continuar.", 401);
+    if (path === "/api/security/snapshot" || path === "/api/security/snapshot/prove" || path === "/api/security/snapshot/verify") {
+      return snapshotProofService().handle(request, ledger);
+    }
     const transferRpc = TRANSFER_RPC_PATH.exec(path);
     if (path === "/api/rpc" || transferRpc) {
       if (!privy) throw new BridgeError("PRIVY_DISABLED", "O proxy JSON-RPC só está disponível com WALLET_PROVIDER=privy.", 409);
