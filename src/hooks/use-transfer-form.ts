@@ -2,6 +2,7 @@ import { useRef, useState } from "react";
 import type { Dispatch, FormEvent, SetStateAction } from "react";
 import type { BridgeState, Direction, SimulationOutcome } from "@/lib/domain/contracts";
 import { centsOf, decimalOf } from "@/lib/client/format";
+import { transferNotice } from "@/lib/client/transfer-notice";
 import type { Perform } from "@/hooks/use-bridge-state";
 
 interface TransferFormOptions {
@@ -49,18 +50,14 @@ export function useTransferForm({ state, privyMode, wrongNetwork, perform, setNo
       ? { direction, amount: amount.trim().replace(",", ".") }
       : { direction, amount: amount.trim().replace(",", "."), outcome };
     const serialized = JSON.stringify(body);
-    if (transferIntent.current?.body !== serialized) transferIntent.current = { body: serialized, key: crypto.randomUUID() };
-    const next = await perform("transfer", "/api/transfers", body, { "Idempotency-Key": transferIntent.current.key });
+    const previous = transferIntent.current;
+    const key = previous?.body === serialized ? previous.key : crypto.randomUUID();
+    transferIntent.current = { body: serialized, key };
+    const next = await perform("transfer", "/api/transfers", body, { "Idempotency-Key": key });
     if (next) {
       transferIntent.current = null;
       setAmount("");
-      setNotice(
-        !privyMode
-          ? "Transferência iniciada. O valor está reservado até a conclusão da simulação."
-          : direction === "wallet_to_mb"
-            ? "Valor reservado. Assine no navegador para enviar a UserOperation pela sua smart account."
-            : "Valor reservado. A tesouraria enviará na Sepolia; o saldo muda somente após a verificação.",
-      );
+      setNotice(transferNotice(next, key));
     }
   }
 

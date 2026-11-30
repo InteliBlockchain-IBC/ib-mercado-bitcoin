@@ -5,7 +5,7 @@ export const statusLabels: Record<string, string> = {
   processing: "Processando",
   awaiting_user_signature: "Aguardando assinatura",
   submitted: "Enviada — verificando na Sepolia",
-  unknown: "Indeterminada — reconsultando",
+  unknown: "Indeterminada",
   confirmed: "Confirmada",
   failed: "Falhou",
 };
@@ -19,7 +19,9 @@ export function StatusBadge({ transaction, privy = false }: StatusBadgeProps) {
   const label = !privy && transaction.status === "unknown"
     ? "Aguardando rede"
     : privy && transaction.status === "submitted"
-      ? "UserOperation enviada — aguardando bundler/Sepolia"
+      ? transaction.direction === "wallet_to_mb"
+        ? "UserOperation enviada (aguardando bundler/Sepolia)"
+        : "Transação da tesouraria enviada (aguardando Sepolia)"
       : statusLabels[transaction.status] ?? transaction.status;
   const tone = transaction.status === "confirmed" || transaction.status === "failed" ? transaction.status : "processing";
   const icon = transaction.status === "confirmed" ? "check" : transaction.status === "failed" ? "close" : "clock";

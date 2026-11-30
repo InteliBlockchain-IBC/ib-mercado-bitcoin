@@ -1,18 +1,8 @@
 import type { Transaction } from "@/lib/domain/contracts";
 import { Icon } from "@/components/icon";
 import { formatAmount } from "@/lib/client/format";
+import { currentOperationNotice } from "@/lib/client/transfer-notice";
 import { StatusBadge } from "@/components/activity/status-badge";
-
-function currentOperationText(tx: Transaction, privyMode: boolean) {
-  switch (tx.status) {
-    case "awaiting_user_signature": return "O valor está reservado. Assine no navegador para enviar a UserOperation pela sua smart account.";
-    case "submitted": return "UserOperation enviada — aguardando bundler/Sepolia. O servidor verifica o receipt e o evento Transfer antes de alterar saldos.";
-    case "unknown": return privyMode ? "Ainda sem evidência suficiente da rede. O valor segue reservado e a consulta continua." : "A rede ainda não respondeu. O valor segue reservado.";
-    case "processing": return privyMode ? "O valor está reservado enquanto a operação é preparada na Sepolia." : "O valor está reservado. A confirmação acontecerá após a janela de simulação.";
-    case "confirmed": return "O valor chegou ao destino e os saldos foram atualizados.";
-    default: return "A operação não foi concluída. O valor reservado voltou à origem.";
-  }
-}
 
 /** Link do explorador ou, enquanto não há, o hash conhecido (modo Privy). */
 function OnChainReference({ tx }: { tx: Transaction }) {
@@ -40,7 +30,7 @@ export function CurrentOperation({ transaction, privyMode }: CurrentOperationPro
         <>
           <StatusBadge transaction={transaction} privy={privyMode}/>
           <strong className="current-amount">{formatAmount(transaction.amount)} <small>Mock USDC</small></strong>
-          <p>{currentOperationText(transaction, privyMode)}</p>
+          <p>{currentOperationNotice(transaction, privyMode)}</p>
           {privyMode ? <OnChainReference tx={transaction}/> : <small>Simulada · sem registro on-chain</small>}
         </>
       ) : <p>Inicie uma transferência para acompanhar seu estado.</p>}
