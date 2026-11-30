@@ -40,10 +40,10 @@ export async function GET(request: Request): Promise<Response> {
     const path = routePath(request);
     const ledger = getLedger();
     if (path === "/api/events") {
-      // SSE: o estado da conta é enviado ao conectar e a cada mudança sinalizada pelo ledger.
-      const accountId = ledger.accountForSession(sessionToken(request));
-      if (!accountId) throw new BridgeError("UNAUTHORIZED", "Entre na conta de demonstração para continuar.", 401);
-      return stateEventStream(ledger, accountId, request.signal);
+      // SSE: o token é revalidado pelo stream antes do primeiro payload e a cada push/heartbeat.
+      const token = sessionToken(request);
+      if (!ledger.accountForSession(token)) throw new BridgeError("UNAUTHORIZED", "Entre na conta de demonstração para continuar.", 401);
+      return stateEventStream(ledger, token, request.signal);
     }
     if (path !== "/api/state") throw new BridgeError("NOT_FOUND", "Endpoint não encontrado.", 404);
     return responseJson(ledger.state(ledger.accountForSession(sessionToken(request))));

@@ -1,12 +1,16 @@
-import { test } from "vitest";
+import { test, vi, afterEach } from "vitest";
 import assert from "node:assert/strict";
 import { Ledger } from "../../src/lib/domain/ledger.ts";
 import { stateEventStream } from "../../src/lib/server/sse.ts";
 
+afterEach(() => {
+  vi.useRealTimers();
+});
+
 function login(ledger: Ledger, email = "sse@example.com") {
   ledger.requestCode(email, 1_000);
   const result = ledger.login(email, "123456", 1_000);
-  return ledger.accountForSession(result.token, 1_000)!;
+  return { token: result.token, accountId: ledger.accountForSession(result.token, 1_000)! };
 }
 
 type StateEvent = { balances: { custodialAvailable: string }; transactions: unknown[] };
@@ -27,11 +31,13 @@ async function nextState(reader: ReadableStreamDefaultReader<Uint8Array>, buffer
 }
 
 test("SSE envia o estado ao conectar, a cada mudança, deduplica e fecha ao abortar", async () => {
+  vi.useFakeTimers({ toFake: ["Date", "setInterval", "clearInterval"] });
+  vi.setSystemTime(1_000);
   const ledger = new Ledger(":memory:");
   try {
-    const accountId = login(ledger);
+    const { token, accountId } = login(ledger);
     const abort = new AbortController();
-    const response = stateEventStream(ledger, accountId, abort.signal, 60_000);
+    const response = stateEventStream(ledger, token, abort.signal, 60_000);
     assert.equal(response.headers.get("content-type"), "text/event-stream; charset=utf-8");
     const reader = response.body!.getReader();
     const buffer = { text: "" };
@@ -62,13 +68,13 @@ test("SSE de outra conta não recebe mudanças alheias", async () => {
     const a = login(ledger, "a@example.com");
     const b = login(ledger, "b@example.com");
     let calls = 0;
-    const off = ledger.onChange(b, () => { calls += 1; });
-    ledger.notifyChange(a);
+    const off = ledger.onChange(b.accountId, () => { calls += 1; });
+    ledger.notifyChange(a.accountId);
     assert.equal(calls, 0);
-    ledger.notifyChange(b);
+    ledger.notifyChange(b.accountId);
     assert.equal(calls, 1);
     off();
-    ledger.notifyChange(b);
+    ledger.notifyChange(b.accountId);
     assert.equal(calls, 1);
   } finally {
     ledger.close();

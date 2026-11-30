@@ -4,12 +4,17 @@ import type { Ledger } from "../domain/ledger.ts";
 export const SSE_HEARTBEAT_MS = 15_000;
 
 /**
- * Server-Sent Events do estado da conta. Envia o estado atual ao conectar e, depois,
- * sempre que o ledger sinaliza mudança da conta (worker de reconciliação ou ação na API).
- * Estados idênticos ao último enviado são descartados. O stream fecha quando o cliente
- * desconecta (`signal`) ou o ledger é fechado.
+ * Server-Sent Events do estado da conta. O token de sessão é a autoridade: a conta é revalidada
+ * antes do primeiro payload, antes de cada push e em cada heartbeat. Logout, expiração, sessão
+ * reapontada ou erro fecham o stream e removem listener e timer. Estados idênticos ao último
+ * enviado são descartados; o stream também fecha quando o cliente desconecta (`signal`).
  */
-export function stateEventStream(ledger: Ledger, accountId: string, signal: AbortSignal, heartbeatMs = SSE_HEARTBEAT_MS): Response {
+export function stateEventStream(
+  ledger: Ledger,
+  token: string | null,
+  signal: AbortSignal,
+  heartbeatMs = SSE_HEARTBEAT_MS,
+): Response {
   const encoder = new TextEncoder();
   let close = () => {};
 
@@ -17,20 +22,18 @@ export function stateEventStream(ledger: Ledger, accountId: string, signal: Abor
     start(controller) {
       let closed = false;
       let last = "";
+      let accountId: string | null = null;
+      let unsubscribe = () => {};
+      let heartbeat: ReturnType<typeof setInterval> | undefined;
+
       const send = (chunk: string) => {
         if (closed) return;
         try { controller.enqueue(encoder.encode(chunk)); } catch { close(); }
       };
-      const push = () => {
-        let json: string;
-        try { json = JSON.stringify(ledger.state(accountId)); } catch { close(); return; }
-        if (json === last) return;
-        last = json;
-        send(`event: state\ndata: ${json}\n\n`);
+      const sessionAccount = () => {
+        try { return ledger.accountForSession(token); } catch { return null; }
       };
-      const unsubscribe = ledger.onChange(accountId, push);
-      const heartbeat = setInterval(() => send(": ping\n\n"), heartbeatMs);
-      heartbeat.unref?.();
+
       close = () => {
         if (closed) return;
         closed = true;
@@ -39,8 +42,30 @@ export function stateEventStream(ledger: Ledger, accountId: string, signal: Abor
         signal.removeEventListener("abort", close);
         try { controller.close(); } catch { /* já fechado */ }
       };
+
+      const push = () => {
+        if (closed) return;
+        const current = sessionAccount();
+        if (current === null || current !== accountId) { close(); return; }
+        let json: string;
+        try { json = JSON.stringify(ledger.state(current)); } catch { close(); return; }
+        if (json === last) return;
+        last = json;
+        send(`event: state\ndata: ${json}\n\n`);
+      };
+
       signal.addEventListener("abort", close);
-      if (signal.aborted) { close(); return; }
+      accountId = sessionAccount();
+      if (!accountId || signal.aborted) { close(); return; }
+
+      unsubscribe = ledger.onChange(accountId, push);
+      heartbeat = setInterval(() => {
+        if (closed) return;
+        if (sessionAccount() !== accountId) { close(); return; }
+        send(": ping\n\n");
+      }, heartbeatMs);
+      heartbeat.unref?.();
+
       send("retry: 3000\n\n"); // reconexão automática do EventSource após 3 s
       push();
     },
