@@ -119,7 +119,7 @@ describe("verifyTransfer", () => {
     await expect(verifyTransfer(reader, expected)).resolves.toEqual({ status: "pending" });
   });
 
-  it("falha em rede incorreta sem consultar o receipt", async () => {
+  it("fica pendente em rede incorreta sem consultar o receipt", async () => {
     let called = false;
     const reader: ReceiptReader = {
       getChainId: async () => 1,
@@ -128,32 +128,26 @@ describe("verifyTransfer", () => {
         return { status: "success", blockNumber: 1n, logs: [transferLog({})] };
       },
     };
-    const result = await verifyTransfer(reader, expected);
-    expect(result).toMatchObject({ status: "failed" });
-    if (result.status === "failed") expect(result.reason).toMatch(/Rede incorreta/);
+    await expect(verifyTransfer(reader, expected)).resolves.toEqual({ status: "pending" });
     expect(called).toBe(false);
   });
 
-  it("falha quando o Transfer vem de outro contrato", async () => {
+  it("fica pendente quando o Transfer vem de outro contrato", async () => {
     const reader = fakeReader({ receipt: { logs: [transferLog({ address: OTHER_TOKEN })] } });
-    const result = await verifyTransfer(reader, expected);
-    expect(result).toMatchObject({ status: "failed" });
-    if (result.status === "failed") expect(result.reason).toMatch(/Nenhum evento Transfer/);
+    await expect(verifyTransfer(reader, expected)).resolves.toEqual({ status: "pending" });
   });
 
   it.each([
     ["origem", { from: STRANGER }],
     ["destino", { to: STRANGER }],
     ["valor", { value: 999_999n }],
-  ])("falha com %s divergente", async (_label, override) => {
+  ])("fica pendente com %s divergente", async (_label, override) => {
     const reader = fakeReader({ receipt: { logs: [transferLog(override)] } });
-    const result = await verifyTransfer(reader, expected);
-    expect(result).toMatchObject({ status: "failed" });
-    if (result.status === "failed") expect(result.reason).toMatch(/não corresponde/);
+    await expect(verifyTransfer(reader, expected)).resolves.toEqual({ status: "pending" });
   });
 
-  it("falha quando não há logs", async () => {
-    await expect(verifyTransfer(fakeReader({}), expected)).resolves.toMatchObject({ status: "failed" });
+  it("fica pendente quando não há logs", async () => {
+    await expect(verifyTransfer(fakeReader({}), expected)).resolves.toEqual({ status: "pending" });
   });
 
   it("relança outros erros de RPC", async () => {

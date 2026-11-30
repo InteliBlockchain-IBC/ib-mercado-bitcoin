@@ -231,7 +231,7 @@ test("wallet_to_mb: awaiting_user_signature -> userOpHash -> receipt do bundler 
   assert.deepEqual(chain.verify.mock.calls.at(-1)![1], { txHash: BUNDLE_TX, token: TOKEN, from: USER, to: TREASURY, units: 40_000_000n, chainId: 11155111 });
 });
 
-test("wallet_to_mb: UserOperation revertida, sender errado e Transfer fora da UserOperation estornam", async () => {
+test("wallet_to_mb: evidência AA negativa ou divergente mantém a reserva sem estorno", async () => {
   const { ledger, accountId, chain } = fixture();
   await seedWallet(ledger, accountId, chain);
   const reverted = (await ledger.transfer(accountId, { direction: "wallet_to_mb", amount: "1" }, "uo-revert-0001", 4_000)).transactions[0];
@@ -251,19 +251,20 @@ test("wallet_to_mb: UserOperation revertida, sender errado e Transfer fora da Us
 
   const state = await ledger.advance(accountId, 5_000);
   const byId = new Map(state.transactions.map((tx) => [tx.id, tx]));
-  assert.equal(byId.get(reverted.id)!.status, "failed");
-  assert.equal(byId.get(reverted.id)!.failureReason, "UserOperation revertida no EntryPoint.");
-  assert.equal(byId.get(reverted.id)!.txHash, hash(0xb1), "hash do bundle é registrado mesmo em falha");
-  assert.equal(byId.get(stranger.id)!.status, "failed");
-  assert.match(byId.get(stranger.id)!.failureReason!, /sender não é a smart account/);
-  assert.equal(byId.get(unscoped.id)!.status, "failed");
-  assert.match(byId.get(unscoped.id)!.failureReason!, /não emitiu o Transfer esperado/);
-  assert.equal(byId.get(wrongEntryPoint.id)!.status, "failed");
+  for (const tx of [reverted, stranger, unscoped, wrongEntryPoint]) {
+    const current = byId.get(tx.id)!;
+    assert.equal(current.status, "unknown");
+    assert.equal(current.settledAt, null);
+    assert.equal(current.txHash, null, "hash não atribuído não é persistido como evidência aceita");
+  }
+  assert.match(byId.get(reverted.id)!.failureReason!, /não confirmada/);
+  assert.match(byId.get(stranger.id)!.failureReason!, /sender ausente ou diferente/);
+  assert.match(byId.get(unscoped.id)!.failureReason!, /não comprovam o Transfer/);
   assert.match(byId.get(wrongEntryPoint.id)!.failureReason!, /EntryPoint inesperado/);
   const verifiedHashes = chain.verify.mock.calls.map((call) => call[1].txHash);
   for (const txHash of [hash(0xb1), hash(0xb2), hash(0xb3), hash(0xb4)]) assert.ok(!verifiedHashes.includes(txHash), "sem verificação RPC após rejeição");
-  assert.equal(state.balances.walletAvailable, "100.00");
-  assert.equal(state.balances.walletReserved, "0.00");
+  assert.equal(state.balances.walletAvailable, "90.00");
+  assert.equal(state.balances.walletReserved, "10.00");
   assert.equal(state.reconciliation.balanced, true);
 });
 
@@ -329,7 +330,7 @@ test("submission recusa conta errada, status errado, formato inválido e hash du
   assert.equal(ledger.state(accountId).reconciliation.balanced, true);
 });
 
-test("verificação failed estorna exatamente a reserva nos dois sentidos", async () => {
+test("revert direto estorna; evidência negativa AA sem atribuição conserva a reserva", async () => {
   const { ledger, accountId, chain } = fixture();
   await seedWallet(ledger, accountId, chain);
   const out = (await ledger.transfer(accountId, { direction: "mb_to_wallet", amount: "5" }, "fail-out-0001", 4_000)).transactions[0];
@@ -337,16 +338,17 @@ test("verificação failed estorna exatamente a reserva nos dois sentidos", asyn
   ledger.submitUserOperation(accountId, back.id, USER_OP, 4_500);
   chain.set(out.txHash!, { status: "failed", reason: "Transação revertida na rede." });
   chain.includeUserOp(USER_OP, 7_000_000n);
-  chain.set(BUNDLE_TX, { status: "failed", reason: "Evento Transfer do token não corresponde à origem, ao destino ou ao valor esperados." });
+  chain.set(BUNDLE_TX, { status: "failed", reason: "Transação revertida na rede." });
   const state = await ledger.advance(accountId, 5_000);
   const byId = new Map(state.transactions.map((tx) => [tx.id, tx]));
   assert.equal(byId.get(out.id)!.status, "failed");
   assert.equal(byId.get(out.id)!.failureReason, "Transação revertida na rede.");
-  assert.equal(byId.get(back.id)!.status, "failed");
+  assert.equal(byId.get(back.id)!.status, "unknown");
+  assert.equal(byId.get(back.id)!.settledAt, null);
   assert.equal(state.balances.custodialAvailable, "9900.00");
-  assert.equal(state.balances.walletAvailable, "100.00");
+  assert.equal(state.balances.walletAvailable, "93.00");
   assert.equal(state.balances.custodialReserved, "0.00");
-  assert.equal(state.balances.walletReserved, "0.00");
+  assert.equal(state.balances.walletReserved, "7.00");
   assert.equal(state.reconciliation.balanced, true);
 });
 

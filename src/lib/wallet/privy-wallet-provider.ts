@@ -28,6 +28,9 @@ import type { ObservationResult, PersistedOperation, SubmitResult, TransferRoute
 type Hex = `0x${string}`;
 const HASH_32 = /^0x[0-9a-fA-F]{64}$/;
 
+/** Verificação independente do receipt e do evento Transfer na rede. */
+type VerifyTransfer = (client: ReceiptReader, expected: ExpectedTransfer) => Promise<VerificationResult>;
+
 export interface PrivyProviderDeps {
   /** Endereço do contrato Mock USDC (6 decimais) em Sepolia. */
   token: Hex;
@@ -38,7 +41,7 @@ export interface PrivyProviderDeps {
   initialize?: () => Promise<void>;
   broadcast?: (operation: PersistedOperation, signedPayload: string) => Promise<void>;
   /** Injetável em testes; padrão: `verifyTransfer` do módulo chain. */
-  verify?: (client: ReceiptReader, expected: ExpectedTransfer) => Promise<VerificationResult>;
+  verify?: VerifyTransfer;
 }
 
 /**
@@ -132,10 +135,14 @@ export class PrivyWalletProvider implements WalletProvider {
   }
 
   /**
-   * `wallet_to_mb`: 1) receipt da UserOperation no bundler (ausente = pending); 2) `sender` deve ser a
-   * smart account reservada e o EntryPoint o v0.6; 3) `success`; 4) o `Transfer` esperado precisa estar
-   * entre os logs DESTA UserOperation (um bundle pode conter outras do mesmo sender); 5) verificação
-   * independente da transação do bundle via RPC (`verifyTransfer`). Erros de rede propagam (→ unknown).
+   * `wallet_to_mb`: 1) receipt da UserOperation no bundler (ausente = pending); 2) `userOpHash`,
+   * `sender` e EntryPoint v0.6 precisam existir e bater com a operação reservada; 3) o `Transfer`
+   * esperado precisa estar entre os logs DESTA UserOperation (um bundle pode conter outras do mesmo
+   * sender); 4) verificação independente da transação do bundle via RPC (`verifyTransfer`).
+   * Qualquer resultado negativo (`success=false`, logs divergentes ou revert do hash informado pelo
+   * bundler) lança para o ledger manter a reserva em `unknown`: sem eventos AA o hash não prova a
+   * associação à UserOperation. Só a confirmação positiva encerra a operação. Erros de rede também
+   * propagam (→ unknown).
    */
   private async observeUserOperation(operation: PersistedOperation): Promise<ObservationResult> {
     if (!operation.userOpHash || !operation.fromAddress || !operation.toAddress || operation.amountUnits === null) {
@@ -144,21 +151,20 @@ export class PrivyWalletProvider implements WalletProvider {
     const { token, publicClient, userOperations, verify = verifyTransfer } = this.deps();
     const receipt = await userOperations.getUserOperationReceipt(operation.userOpHash as Hex);
     if (!receipt) return { status: "pending" };
-    if (receipt.userOpHash && receipt.userOpHash.toLowerCase() !== operation.userOpHash.toLowerCase()) {
-      throw new Error("Bundler devolveu receipt de outra UserOperation.");
+    if (typeof receipt.userOpHash !== "string" || receipt.userOpHash.toLowerCase() !== operation.userOpHash.toLowerCase()) {
+      throw new Error("Receipt do bundler sem userOpHash ou de outra UserOperation.");
     }
     const txHash = receipt.receipt?.transactionHash;
     if (typeof txHash !== "string" || !HASH_32.test(txHash)) {
       throw new Error("Receipt da UserOperation sem hash de transação válido.");
     }
     const found = { txHash: txHash.toLowerCase() };
-    if (!isAddressEqual(receipt.sender, operation.fromAddress as Hex)) {
-      return { status: "failed", reason: "UserOperation enviada por outra conta: o sender não é a smart account vinculada.", ...found };
+    if (typeof receipt.sender !== "string" || !isAddressEqual(receipt.sender, operation.fromAddress as Hex)) {
+      throw new Error("Receipt do bundler com sender ausente ou diferente da smart account vinculada.");
     }
-    if (receipt.entryPoint && !isAddressEqual(receipt.entryPoint, ENTRY_POINT_V06)) {
-      return { status: "failed", reason: "UserOperation processada por um EntryPoint inesperado.", ...found };
+    if (typeof receipt.entryPoint !== "string" || !isAddressEqual(receipt.entryPoint, ENTRY_POINT_V06)) {
+      throw new Error("Receipt do bundler sem EntryPoint v0.6 ou com EntryPoint inesperado.");
     }
-    if (!receipt.success) return { status: "failed", reason: "UserOperation revertida no EntryPoint.", ...found };
 
     const expected: ExpectedTransfer = {
       txHash: txHash as Hex,
@@ -168,13 +174,22 @@ export class PrivyWalletProvider implements WalletProvider {
       units: operation.amountUnits,
       chainId: SEPOLIA_CHAIN_ID,
     };
+    // Nenhum resultado negativo do receipt do bundler é terminal: sem eventos AA não há como
+    // provar que a transação informada pertence a este userOpHash. O ledger fica `unknown` e a
+    // reserva permanece até conciliação manual.
+    if (receipt.success !== true) {
+      throw new Error("Receipt do bundler indica UserOperation não confirmada; a associação à transação não pode ser comprovada sem eventos AA.");
+    }
     const scoped = await verifyTransfer(userOperationLogsReader(receipt), expected);
     if (scoped.status !== "confirmed") {
-      return { status: "failed", reason: "A UserOperation não emitiu o Transfer esperado (token, origem, destino ou valor divergentes).", ...found };
+      throw new Error("Logs da UserOperation não comprovam o Transfer esperado; a associação à transação não pode ser comprovada sem eventos AA.");
     }
     const result = await verify(publicClient, expected);
     if (result.status === "confirmed") return { status: "confirmed", ...found };
-    if (result.status === "failed") return { status: "failed", reason: result.reason, ...found };
+    if (result.status === "failed") {
+      // Revert de um hash informado pelo bundler não prova que a transação contém esta UserOperation.
+      throw new Error("RPC reverteu a transação informada pelo bundler, mas a associação ao userOpHash não pode ser comprovada sem eventos AA.");
+    }
     return { status: "pending", ...found };
   }
 

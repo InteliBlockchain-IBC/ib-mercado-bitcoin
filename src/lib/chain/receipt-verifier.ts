@@ -39,20 +39,17 @@ function isReceiptNotFound(error: unknown): boolean {
 /**
  * Verifica independentemente, no servidor, que `txHash` foi minerada com sucesso
  * na rede esperada e emitiu um `Transfer` do token correto com origem, destino e
- * valor exatos. Erros de RPC que não sejam "receipt não encontrado" são relançados
- * para que o chamador os trate como estado `unknown`.
+ * valor exatos. Rede divergente ou receipt `success` sem o `Transfer` esperado devolvem
+ * `pending`: a evidência é insuficiente e a reserva não pode ser estornada. Erros de RPC
+ * que não sejam "receipt não encontrado" são relançados para o chamador tratar como `unknown`.
  */
 export async function verifyTransfer(
   client: ReceiptReader,
   expected: ExpectedTransfer,
 ): Promise<VerificationResult> {
   const chainId = await client.getChainId();
-  if (chainId !== expected.chainId) {
-    return {
-      status: "failed",
-      reason: `Rede incorreta: esperado chainId ${expected.chainId}, recebido ${chainId}.`,
-    };
-  }
+  // Rede divergente não prova falha da operação: mantém a reserva e a observação.
+  if (chainId !== expected.chainId) return { status: "pending" };
 
   let receipt: Receipt;
   try {
@@ -66,7 +63,6 @@ export async function verifyTransfer(
     return { status: "failed", reason: "Transação revertida na rede." };
   }
 
-  let sawTokenTransfer = false;
   for (const log of receipt.logs) {
     if (!isAddressEqual(log.address, expected.token)) continue;
     let args: { from: `0x${string}`; to: `0x${string}`; value: bigint };
@@ -81,7 +77,6 @@ export async function verifyTransfer(
     } catch {
       continue; // log do token que não é Transfer
     }
-    sawTokenTransfer = true;
     if (
       isAddressEqual(args.from, expected.from) &&
       isAddressEqual(args.to, expected.to) &&
@@ -91,10 +86,6 @@ export async function verifyTransfer(
     }
   }
 
-  return {
-    status: "failed",
-    reason: sawTokenTransfer
-      ? "Evento Transfer do token não corresponde à origem, ao destino ou ao valor esperados."
-      : "Nenhum evento Transfer do contrato esperado foi encontrado na transação.",
-  };
+  // Receipt success sem o Transfer esperado é evidência insuficiente, não falha terminal.
+  return { status: "pending" };
 }

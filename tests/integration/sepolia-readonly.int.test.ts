@@ -109,22 +109,22 @@ describe.skipIf(missing.length > 0)("Sepolia (somente leitura)", () => {
       expect(result).toEqual({ status: "confirmed", blockNumber: historical.blockNumber });
     });
 
-    test("falha com valor divergente", async (ctx) => {
+    test("mantém pendente com valor divergente", async (ctx) => {
       if (!historical) return ctx.skip("nenhum Transfer da tesouraria encontrado");
       const result = await verifyTransfer(client as unknown as ReceiptReader, expectedFor(historical, { units: historical.value + 1n }));
-      expect(result.status).toBe("failed");
+      expect(result.status).toBe("pending");
     });
 
-    test("falha com destinatário divergente", async (ctx) => {
+    test("mantém pendente com destinatário divergente", async (ctx) => {
       if (!historical) return ctx.skip("nenhum Transfer da tesouraria encontrado");
       const result = await verifyTransfer(client as unknown as ReceiptReader, expectedFor(historical, { to: randomAddress() }));
-      expect(result.status).toBe("failed");
+      expect(result.status).toBe("pending");
     });
 
-    test("falha quando a rede esperada é outra", async (ctx) => {
+    test("mantém pendente quando a rede esperada é outra", async (ctx) => {
       if (!historical) return ctx.skip("nenhum Transfer da tesouraria encontrado");
       const result = await verifyTransfer(client as unknown as ReceiptReader, expectedFor(historical, { chainId: 1 }));
-      expect(result.status).toBe("failed");
+      expect(result.status).toBe("pending");
     });
 
     test("fica pending para um hash inexistente", async () => {

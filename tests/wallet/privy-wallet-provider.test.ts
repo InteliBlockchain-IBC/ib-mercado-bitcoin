@@ -137,17 +137,24 @@ test("wallet_to_mb: observação pelo receipt do bundler", async () => {
   const pendingRpc = makeProvider({ status: "pending" }, userOpReceipt());
   assert.deepEqual(await pendingRpc.provider.observe(returning()), { status: "pending", txHash: BUNDLE_TX });
 
-  const reverted = makeProvider(undefined, userOpReceipt({ success: false }));
-  assert.deepEqual(await reverted.provider.observe(returning()), { status: "failed", reason: "UserOperation revertida no EntryPoint.", txHash: BUNDLE_TX });
-  assert.equal(reverted.verify.mock.calls.length, 0);
+  const revertedPending = makeProvider({ status: "pending" }, userOpReceipt({ success: false }));
+  await assert.rejects(() => revertedPending.provider.observe(returning()), /associação|eventos AA/i);
+
+  const reverted = makeProvider({ status: "failed", reason: "Transação revertida na rede." }, userOpReceipt({ success: false }));
+  await assert.rejects(() => reverted.provider.observe(returning()), /associação|eventos AA/i);
 
   const wrongSender = makeProvider(undefined, userOpReceipt({ sender: OWNER }));
-  const result = await wrongSender.provider.observe(returning());
-  assert.equal(result.status, "failed");
+  await assert.rejects(() => wrongSender.provider.observe(returning()), /sender/);
   assert.equal(wrongSender.verify.mock.calls.length, 0);
 
-  const wrongAmount = makeProvider(undefined, userOpReceipt());
-  assert.equal((await wrongAmount.provider.observe(returning({ amountUnits: 1n }))).status, "failed", "Transfer da UserOperation precisa bater o valor");
+  const wrongAmountPending = makeProvider({ status: "pending" }, userOpReceipt());
+  await assert.rejects(
+    () => wrongAmountPending.provider.observe(returning({ amountUnits: 1n })),
+    /associação|eventos AA/i,
+    "Transfer da UserOperation precisa bater o valor",
+  );
+  const wrongAmountFailed = makeProvider({ status: "failed", reason: "Transação revertida na rede." }, userOpReceipt());
+  await assert.rejects(() => wrongAmountFailed.provider.observe(returning({ amountUnits: 1n })), /associação|eventos AA/i);
 
   await assert.rejects(() => makeProvider(undefined, new Error("bundler fora do ar")).provider.observe(returning()), /bundler fora do ar/);
   await assert.rejects(() => makeProvider(undefined, userOpReceipt({ userOpHash: BUNDLE_TX })).provider.observe(returning()), /outra UserOperation/);
