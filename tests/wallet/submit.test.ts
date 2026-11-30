@@ -131,10 +131,11 @@ test("vínculo antigo somente com EOA (sem owner_address) aparece inativo e não
   assert.deepEqual(ledger.state(legacy).wallet, { active: false, address: null, ownerAddress: null, simulated: false, smartAccount: null });
   assert.equal(ledger.linkedSmartAccount(legacy), null);
   await assert.rejects(() => ledger.transfer(legacy, { direction: "mb_to_wallet", amount: "1" }, "legacy-0001", 2_000), code("WALLET_INACTIVE"));
-  // Revincular grava a smart account e a EOA dona.
-  const relinked = ledger.linkWallet(legacy, OTHER_USER, OTHER_OWNER);
-  assert.equal(relinked.wallet.address, OTHER_USER);
-  assert.equal(relinked.wallet.ownerAddress, OTHER_OWNER);
+  // O formato legado não prova qual endereço operacional deveria receber o saldo.
+  // Trocar a EOA antiga pela smart account exige conciliação, não revinculação automática.
+  const before = ledger.state(legacy);
+  assert.throws(() => ledger.linkWallet(legacy, OTHER_USER, OTHER_OWNER), code("WALLET_LINK_IMMUTABLE"));
+  assert.deepEqual(ledger.state(legacy), before);
 });
 
 test("mb_to_wallet: tesouraria envia, fica submitted e só credita após verificação", async () => {
@@ -587,7 +588,9 @@ test("vinculação: EOA vem do Privy, smart account é derivada no servidor e am
   assert.throws(() => ledger.linkWallet(second, OTHER_USER, OWNER), code("WALLET_ALREADY_LINKED"), "a mesma EOA não pode ser dona em duas contas");
   assert.throws(() => ledger.linkWallet(second, "0x123", OWNER), code("INVALID_ADDRESS"));
   assert.throws(() => ledger.linkWallet(second, OTHER_USER, OTHER_USER), code("INVALID_ADDRESS"), "smart account e dona distintas");
-  assert.throws(() => ledger.linkWallet(accountId, OTHER_USER, OTHER_OWNER), code("PENDING_TRANSACTION"));
+  const beforeConflict = ledger.state(accountId);
+  assert.throws(() => ledger.linkWallet(accountId, OTHER_USER, OTHER_OWNER), code("WALLET_LINK_IMMUTABLE"));
+  assert.deepEqual(ledger.state(accountId), beforeConflict);
 });
 
 test("vinculação: falha ao derivar a smart account vira 502 sem detalhes do RPC", async () => {

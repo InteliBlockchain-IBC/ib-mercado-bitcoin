@@ -372,8 +372,20 @@ export class Ledger {
       const account = this.account(accountId);
       const current = account.wallet_address as string | null;
       const currentOwner = account.owner_address as string | null;
-      if (current?.toLowerCase() === smartAccount.toLowerCase() && currentOwner?.toLowerCase() === ownerAddress.toLowerCase()) {
-        return this.state(accountId);
+      const samePair = current?.toLowerCase() === smartAccount.toLowerCase()
+        && currentOwner?.toLowerCase() === ownerAddress.toLowerCase();
+      if (samePair) return this.state(accountId);
+      // Vínculo completo é imutável. O legado parcial (só smart account) só aceita completar a EOA
+      // dona para o mesmo endereço operacional; nunca troca o saldo para outro endereço.
+      if (current !== null || currentOwner !== null) {
+        const completesLegacy = current !== null && currentOwner === null && current.toLowerCase() === smartAccount.toLowerCase();
+        if (!completesLegacy) {
+          throw new BridgeError(
+            "WALLET_LINK_IMMUTABLE",
+            "Esta conta já tem uma wallet vinculada e o vínculo é imutável. Use a wallet atual.",
+            409,
+          );
+        }
       }
       const other = this.statement(`SELECT id FROM accounts WHERE id <> ? AND (
           lower(wallet_address) IN (lower(?), lower(?)) OR lower(owner_address) IN (lower(?), lower(?)))`)
