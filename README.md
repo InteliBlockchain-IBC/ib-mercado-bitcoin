@@ -63,6 +63,73 @@ O proxy JSON-RPC exige uma sessão autenticada. Use `POST /api/rpc` para consult
 
 Redefinir a demonstração apaga suas operações, restaura os saldos e desativa a carteira; o login continua ativo. Reiniciar o servidor preserva os dados. A ativação da carteira e os identificadores desta base são fictícios. **Não envie ativos aos endereços mostrados.**
 
+## Demonstração ZK de um snapshot
+
+O circuito prova que quatro saldos privados (disponível e reservado, na conta e na wallet) e dois restos de precisão somam **10.000 Mock USDC**, sem revelar cada parcela. Cada saldo é não negativo e limitado ao total; os restos ficam abaixo de um centavo. A prova também verifica um compromisso SHA-256 que inclui esses valores, um salt aleatório de 32 bytes, o identificador do snapshot e o ambiente.
+
+O verificador recebe a prova, o compromisso, o total e os identificadores públicos. A chave verificadora e o circuito têm hashes fixados em [`manifest.json`](experiments/private-ledger-snapshot/manifest.json). A referência pública precisa ser guardada pelo avaliador antes de receber a prova. Aceitar uma referência escolhida junto com a prova permitiria ao produtor trocar o snapshot inteiro.
+
+A geração e a verificação usam processos separados do servidor Next.js, sem Privy, RPC, credenciais ou transações de rede. Na interface, o snapshot vem da conta simulada aberta e o witness permanece no servidor. O demo de terminal cria seu próprio SQLite temporário e captura os saldos em uma transação somente leitura. O verificador recebe apenas a prova e a referência pública.
+
+### Preparar uma vez (Linux x64)
+
+Requer Node.js 24+, cerca de 1 GB de memória livre para gerar a prova e acesso à internet na instalação inicial. O Barretenberg pode baixar parâmetros públicos de referência (CRS); depois de armazenados localmente, o ensaio pode rodar sem rede. O par fixado é Noir `1.0.0-beta.20` e Barretenberg `5.0.0-nightly.20260324`, conforme o [exemplo oficial desta versão do Noir](https://github.com/noir-lang/noir/blob/v1.0.0-beta.20/examples/browser/package.json).
+
+Baixe o [release oficial](https://github.com/noir-lang/noir/releases/tag/v1.0.0-beta.20), confira o arquivo e instale o binário apenas no diretório do experimento:
+
+```sh
+(
+  set -eu
+  work=$(mktemp -d)
+  trap 'rm -rf "$work"' EXIT
+  curl -fL https://github.com/noir-lang/noir/releases/download/v1.0.0-beta.20/noir-x86_64-unknown-linux-gnu.tar.gz -o "$work/noir.tar.gz"
+  echo "8fa04d56093dadd8e995c6fb3f93ddf5799fb1dc38033d08d554d607c8432ae7  $work/noir.tar.gz" | sha256sum -c -
+  tar -xzf "$work/noir.tar.gz" -C "$work" nargo
+  mkdir -p experiments/private-ledger-snapshot/.tools
+  install -m 755 "$work/nargo" experiments/private-ledger-snapshot/.tools/nargo
+)
+npm run zk:setup
+```
+
+O setup confere o binário, executa os testes do circuito e reproduz a chave verificadora. Divergências interrompem a preparação. As dependências ficam no experimento, com lock próprio e scripts de instalação desativados; não entram no bundle da aplicação.
+
+### Apresentar na interface
+
+Depois do preparo, inicie `npm run dev` e entre na conta simulada. Na **Visão geral**, use o painel de prova privada:
+
+1. Clique em **Gerar prova**. A interface guarda primeiro o compromisso público e depois solicita a prova dos saldos capturados da sua conta.
+2. Clique em **Verificar prova** para executar o verificador real em outro processo.
+3. Use **Testar adulteração** para mudar um byte da prova e conferir sua rejeição pelo mesmo verificador.
+
+A prova representa o instante da captura. Gere outra após movimentar os saldos. O servidor limita a concorrência e a frequência dos pedidos; uma falha de ferramenta aparece como erro, nunca como adulteração detectada. A função fica disponível apenas no modo simulado.
+
+### Apresentar no terminal
+
+```sh
+npm run zk:demo
+npm run zk:test
+```
+
+O demo informa tempo, tamanho da prova e cinco resultados: prova válida aceita; identificador, compromisso, total ou prova adulterados recusados. Nos casos de identificador e compromisso, altera também os campos públicos da prova para exercitar a verificação criptográfica. Uma falha de ferramenta não conta como adulteração detectada.
+
+O diretório temporário informado contém `snapshot.private.json` (saldos e salt, permissão `0600`) e arquivos públicos `*.proof.json` e `*.expected.json`. Compartilhe somente a prova e a referência pública. Para verificar em outro terminal:
+
+```sh
+npm run zk:verify -- --proof /caminho/valid.proof.json --expected /caminho/expected.json
+```
+
+Saídas: `0` para prova válida, `1` para prova ou referência inválida e `2` para entrada indisponível, configuração incompleta ou erro operacional. Nenhum erro deve ser interpretado como prova válida.
+
+Para capturar outra conta de um ledger **simulado** existente, sem criar contas nem migrar o banco:
+
+```sh
+npm run zk:export -- --database /caminho/demo.sqlite --account-id UUID_DA_CONTA --out /caminho/novo-diretorio
+npm run zk:prove -- --snapshot /caminho/novo-diretorio/snapshot.private.json --out /caminho/nova-prova.json
+npm run zk:verify -- --proof /caminho/nova-prova.json --expected /caminho/novo-diretorio/expected.json
+```
+
+A prova certifica a abertura do compromisso e as regras do circuito. Não certifica a origem dos números, a identidade de quem exportou, a completude ou autenticidade do histórico, a atualidade do snapshot ou a solvência on-chain. Um operador com controle do banco pode inventar outro estado contabilmente consistente. Registros antigos não ganham autenticidade retroativa. O circuito e a toolchain são experimentais, sem auditoria criptográfica independente.
+
 ## Desenvolver e verificar
 
 ```sh
