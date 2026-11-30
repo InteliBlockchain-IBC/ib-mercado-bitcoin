@@ -4,6 +4,8 @@
   "compiler": "1.0.0-beta.20",
   "compilerBinarySha256LinuxX64": "8d397e32bc9e9be633ce1e89d0c350e33e97f9d8938b2ddda5d5c0365023dbb2",
   "compilerArchiveSha256LinuxX64": "8fa04d56093dadd8e995c6fb3f93ddf5799fb1dc38033d08d554d607c8432ae7",
+  "sourceFilesSha256": "722dc9ebd788ed6d255f533190ace70e99163867fc29540c8c969d7ac5be93c2",
+  "artifactFileSha256": "e736eca95bfb49bf9d663330ea2998fbed767ecd41d3180a61e9719f71f5b2b6",
   "circuitDigest": "a2787c97389bab24a166960cb396194b0f26b7402e5af4c66b29a2a0233e119d",
   "verificationKeyDigest": "00e36f2418584d672a2fe6e770104cf938c11f87f932eff45b747036ca0f52fb",
   "publicInputs": 81,

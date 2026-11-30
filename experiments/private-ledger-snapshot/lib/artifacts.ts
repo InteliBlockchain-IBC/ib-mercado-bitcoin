@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { fileURLToPath } from "node:url";
+import { join } from "node:path";
 import manifest from "../manifest.json" with { type: "json" };
 import { readBytes, readJson } from "./files.ts";
 
@@ -16,18 +17,33 @@ export function sha256(bytes: Uint8Array): string {
   return createHash("sha256").update(bytes).digest("hex");
 }
 
+function parseCircuit(circuit: unknown) {
+  if (!circuit || typeof circuit !== "object" || !("bytecode" in circuit) || typeof circuit.bytecode !== "string"
+    || !("abi" in circuit) || !circuit.abi || typeof circuit.abi !== "object"
+    || !("parameters" in circuit.abi) || !Array.isArray(circuit.abi.parameters)
+    || sha256(Buffer.from(circuit.bytecode, "base64")) !== TRUST.circuitDigest) throw new Error();
+  return { bytecode: circuit.bytecode, abi: circuit.abi };
+}
+
 export function readCircuit(path = CIRCUIT_FILE) {
   try {
-    const circuit = readJson(path, 4 * 1024 * 1024);
-    if (!circuit || typeof circuit !== "object" || !("bytecode" in circuit) || typeof circuit.bytecode !== "string"
-      || !("abi" in circuit) || !circuit.abi || typeof circuit.abi !== "object"
-      || !("parameters" in circuit.abi) || !Array.isArray(circuit.abi.parameters)
-      || sha256(Buffer.from(circuit.bytecode, "base64")) !== TRUST.circuitDigest) throw new Error();
-    // O bytecode é fixado acima; o ABI é consumido apenas pelo gerador local de witness.
-    // O verificador não recebe ABI nem circuito do produtor da prova.
-    return { ...circuit, bytecode: circuit.bytecode, abi: circuit.abi };
+    return parseCircuit(readJson(path, 4 * 1024 * 1024));
   } catch {
-    throw new Error("UNTRUSTED_PROOF_ARTIFACT: compile o circuito fixado antes de gerar provas.");
+    throw new Error("UNTRUSTED_PROOF_ARTIFACT: prepare o circuito fixado antes de gerar provas.");
+  }
+}
+
+/** Confere também ABI e fontes; CRLF e LF representam o mesmo checkout de texto. */
+export function readPinnedCircuit(path = join(ROOT, "release/circuit.json"), sourceDirectory = join(ROOT, "circuit")) {
+  try {
+    const text = (file: string) => readBytes(file, 4 * 1024 * 1024).toString("utf8").replace(/\r\n/g, "\n");
+    const sources = JSON.stringify([text(join(sourceDirectory, "Nargo.toml")), text(join(sourceDirectory, "src/main.nr"))]);
+    const artifact = text(path);
+    if (sha256(Buffer.from(sources)) !== manifest.sourceFilesSha256
+      || sha256(Buffer.from(artifact)) !== manifest.artifactFileSha256) throw new Error();
+    return parseCircuit(JSON.parse(artifact));
+  } catch {
+    throw new Error("UNTRUSTED_PROOF_ARTIFACT: fontes ou artefato portátil divergem dos hashes fixados.");
   }
 }
 

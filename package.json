@@ -17,6 +17,7 @@
     "test:integration": "vitest run --config vitest.integration.config.ts",
     "reconcile:onchain": "node scripts/poc/reconcile-onchain.mjs",
     "zk:setup": "npm ci --prefix experiments/private-ledger-snapshot --ignore-scripts --no-audit --no-fund && node experiments/private-ledger-snapshot/scripts/setup.mjs",
+    "zk:rebuild": "node experiments/private-ledger-snapshot/scripts/setup.mjs --rebuild",
     "zk:demo": "node experiments/private-ledger-snapshot/scripts/cli.mjs demo",
     "zk:export": "node experiments/private-ledger-snapshot/scripts/cli.mjs export",
     "zk:prove": "node experiments/private-ledger-snapshot/scripts/cli.mjs prove",
