@@ -4,6 +4,10 @@ data/
 *.tsbuildinfo
 .env*
 !.env.example
+
+# Snapshots privados e arquivos interrompidos da prova ZK
+*.private.json
+.zk-write-*.tmp
 .impeccable/review/
 .impeccable/questions/
 .impeccable/briefs/

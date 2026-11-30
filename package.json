@@ -15,7 +15,13 @@
     "preflight:poc": "node scripts/poc/preflight-poc.mjs",
     "diagnose:sepolia": "node scripts/poc/sepolia-diagnostics.mjs",
     "test:integration": "vitest run --config vitest.integration.config.ts",
-    "reconcile:onchain": "node scripts/poc/reconcile-onchain.mjs"
+    "reconcile:onchain": "node scripts/poc/reconcile-onchain.mjs",
+    "zk:setup": "npm ci --prefix experiments/private-ledger-snapshot --ignore-scripts --no-audit --no-fund && node experiments/private-ledger-snapshot/scripts/setup.mjs",
+    "zk:demo": "node experiments/private-ledger-snapshot/scripts/cli.mjs demo",
+    "zk:export": "node experiments/private-ledger-snapshot/scripts/cli.mjs export",
+    "zk:prove": "node experiments/private-ledger-snapshot/scripts/cli.mjs prove",
+    "zk:verify": "node experiments/private-ledger-snapshot/scripts/cli.mjs verify",
+    "zk:test": "node --test --test-concurrency=1 experiments/private-ledger-snapshot/tests/*.test.mjs"
   },
   "engines": {
     "node": ">=24.0.0"
