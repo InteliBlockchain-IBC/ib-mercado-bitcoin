@@ -71,11 +71,38 @@ O verificador recebe a prova, o compromisso, o total e os identificadores públi
 
 A geração e a verificação usam processos separados do servidor Next.js, sem Privy, RPC, credenciais ou transações de rede. Na interface, o snapshot vem da conta simulada aberta e o witness permanece no servidor. O demo de terminal cria seu próprio SQLite temporário e captura os saldos em uma transação somente leitura. O verificador recebe apenas a prova e a referência pública.
 
-### Preparar uma vez (Linux x64)
+### Preparar uma vez (Windows ou Linux)
 
-Requer Node.js 24+, cerca de 1 GB de memória livre para gerar a prova e acesso à internet na instalação inicial. O Barretenberg pode baixar parâmetros públicos de referência (CRS); depois de armazenados localmente, o ensaio pode rodar sem rede. O par fixado é Noir `1.0.0-beta.20` e Barretenberg `5.0.0-nightly.20260324`, conforme o [exemplo oficial desta versão do Noir](https://github.com/noir-lang/noir/blob/v1.0.0-beta.20/examples/browser/package.json).
+Requer Node.js 24+, cerca de 1 GB de memória livre e internet na primeira preparação. Execute na raiz do projeto:
 
-Baixe o [release oficial](https://github.com/noir-lang/noir/releases/tag/v1.0.0-beta.20), confira o arquivo e instale o binário apenas no diretório do experimento:
+```sh
+npm ci
+npm run zk:setup
+```
+
+O setup confere os hashes das fontes e do artefato público em `release/circuit.json`, incluindo ABI e bytecode, e reproduz a chave verificadora fixada. O circuito já compilado permite preparar a demonstração sem instalar Nargo. No Windows, o Barretenberg usa o backend WASM; no Linux, usa o backend disponível no SDK. A regra provada e a chave são as mesmas.
+
+As dependências ficam no experimento, com lock próprio e scripts de instalação desativados; não entram no bundle da aplicação. Parâmetros públicos (CRS) podem ser baixados na primeira execução e ficam no perfil do usuário. Depois do cache preparado, o ensaio pode rodar sem rede. O par fixado é Noir `1.0.0-beta.20` e Barretenberg `5.0.0-nightly.20260324`, conforme o [exemplo oficial desta versão do Noir](https://github.com/noir-lang/noir/blob/v1.0.0-beta.20/examples/browser/package.json).
+
+#### Windows: PowerShell, sem WSL para a aplicação ou o ZK
+
+Na pasta do projeto, use Node.js x64 e npm instalados no próprio Windows:
+
+```powershell
+npm.cmd ci
+npm.cmd run zk:setup
+$env:WALLET_PROVIDER = "simulated"
+$env:MB_DATABASE_PATH = Join-Path $PWD "data\bridge-windows-demo.sqlite"
+npm.cmd run dev
+```
+
+Abra <http://127.0.0.1:3000> e entre na conta de demonstração. Para apresentar pelo terminal, use `npm.cmd run zk:demo`. `npm.cmd` funciona também quando o PowerShell bloqueia o arquivo `npm.ps1`, sem mudar a política de execução. Instale as dependências no Windows; não copie `node_modules` de uma máquina Linux.
+
+O app e o ZK não exigem Bash, Docker ou WSL. O script opcional de deploy do contrato com Foundry continua usando Bash/WSL. Exportações da CLI precisam de um destino que suporte hardlinks, como NTFS; arquivos privados herdam as ACLs da pasta no Windows. Guarde-os em uma pasta pessoal, fora de diretórios compartilhados.
+
+#### Reconstruir o circuito a partir das fontes (opcional, Linux x64)
+
+O release fixado do Noir não fornece Nargo para Windows. Para conferir a reconstrução completa no Linux x64, baixe o [release oficial](https://github.com/noir-lang/noir/releases/tag/v1.0.0-beta.20), valide o arquivo e instale o binário só no experimento:
 
 ```sh
 (
@@ -88,10 +115,10 @@ Baixe o [release oficial](https://github.com/noir-lang/noir/releases/tag/v1.0.0-
   mkdir -p experiments/private-ledger-snapshot/.tools
   install -m 755 "$work/nargo" experiments/private-ledger-snapshot/.tools/nargo
 )
-npm run zk:setup
+npm run zk:rebuild
 ```
 
-O setup confere o binário, executa os testes do circuito e reproduz a chave verificadora. Divergências interrompem a preparação. As dependências ficam no experimento, com lock próprio e scripts de instalação desativados; não entram no bundle da aplicação.
+A reconstrução executa os oito testes Noir, compila as fontes e compara o resultado com o artefato portátil e a chave fixados. Nenhuma checagem do compilador é desativada. Os testes de reconstrução são opcionais quando esse compilador não está instalado; os testes portáteis continuam executando.
 
 ### Apresentar na interface
 
@@ -112,7 +139,7 @@ npm run zk:test
 
 O demo informa tempo, tamanho da prova e cinco resultados: prova válida aceita; identificador, compromisso, total ou prova adulterados recusados. Nos casos de identificador e compromisso, altera também os campos públicos da prova para exercitar a verificação criptográfica. Uma falha de ferramenta não conta como adulteração detectada.
 
-O diretório temporário informado contém `snapshot.private.json` (saldos e salt, permissão `0600`) e arquivos públicos `*.proof.json` e `*.expected.json`. Compartilhe somente a prova e a referência pública. Para verificar em outro terminal:
+O diretório temporário informado contém `snapshot.private.json` (saldos e salt; permissão `0600` em POSIX e ACLs herdadas no Windows) e arquivos públicos `*.proof.json` e `*.expected.json`. Compartilhe somente a prova e a referência pública. Para verificar em outro terminal:
 
 ```sh
 npm run zk:verify -- --proof /caminho/valid.proof.json --expected /caminho/expected.json

@@ -47,6 +47,22 @@ Abra <http://127.0.0.1:3000>, informe qualquer e-mail, peça o código e entre c
 - Sem `.env`, o modo é `simulated`: carteira fictícia, nenhuma chamada de rede.
 - Para resultados de falha e expiração, use o painel de laboratório.
 
+### Windows com ZK na interface
+
+Use PowerShell com Node.js 24+ x64 instalado no Windows. Dentro da pasta clonada:
+
+```powershell
+npm.cmd ci
+npm.cmd run zk:setup
+$env:WALLET_PROVIDER = "simulated"
+$env:MB_DATABASE_PATH = Join-Path $PWD "data\bridge-windows-demo.sqlite"
+npm.cmd run dev
+```
+
+Na **Visão geral**, o painel **Prova privada de saldos (ZK)** permite gerar, verificar e testar uma adulteração da prova da conta aberta. O preparo usa um artefato público com hashes fixados e reproduz a chave verificadora; não exige Nargo, Bash ou WSL. A primeira execução pode baixar parâmetros públicos. Veja [o preparo e os limites do ZK](../README.md#demonstração-zk-de-um-snapshot).
+
+O WSL citado nos pré-requisitos serve ao script opcional de deploy do contrato com Foundry, não à aplicação ou ao ZK. Não transporte `node_modules` do Linux para o Windows; use a instalação local acima.
+
 Verificação:
 
 ```bash
