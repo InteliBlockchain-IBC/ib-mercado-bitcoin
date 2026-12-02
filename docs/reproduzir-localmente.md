@@ -37,14 +37,19 @@ O script de deploy já procura o Foundry em `~/.foundry/bin`, mesmo que essa pas
 ```bash
 git clone https://github.com/m4rcusml/ib-mercado-bitcoin.git
 cd ib-mercado-bitcoin
-npm install
+npm ci
+mkdir -p -m 700 "$HOME/.local/share/mb-wallet-bridge-demo"
+export MB_RESERVATION_SIGNING_KEY_PATH="$HOME/.local/share/mb-wallet-bridge-demo/issuer.private.pem"
+export MB_RESERVATION_VERIFY_KEY_PATH="$HOME/.local/share/mb-wallet-bridge-demo/issuer.public.pem"
+npm run reservation:key -- create --private "$MB_RESERVATION_SIGNING_KEY_PATH" --public "$MB_RESERVATION_VERIFY_KEY_PATH"
+npm run reservation:key -- bind --database data/bridge.sqlite --public "$MB_RESERVATION_VERIFY_KEY_PATH" --mode simulated
 npm run dev
 ```
 
 Abra <http://127.0.0.1:3000>, informe qualquer e-mail, peça o código e entre com o código mostrado na tela.
 
 - O banco SQLite é criado em `data/bridge.sqlite` e persiste entre reinícios.
-- Sem `.env`, o modo é `simulated`: carteira fictícia, nenhuma chamada de rede.
+- As transferências não acessam redes externas. O emissor Ed25519 é local; mantenha os dois caminhos configurados nos próximos inícios, por ambiente ou `.env.local`. Sem eles, login e leitura funcionam, mas novas reservas são recusadas antes de mover saldo.
 - Para resultados de falha e expiração, use o painel de laboratório.
 
 ### Windows com ZK na interface
@@ -53,13 +58,24 @@ Use PowerShell com Node.js 24+ x64 instalado no Windows. Dentro da pasta clonada
 
 ```powershell
 npm.cmd ci
-npm.cmd run zk:setup
+$keyDir = Join-Path $env:LOCALAPPDATA "MBWalletBridgeDemo"
+New-Item -ItemType Directory -Force -Path $keyDir | Out-Null
+$env:MB_RESERVATION_SIGNING_KEY_PATH = Join-Path $keyDir "issuer.private.pem"
+$env:MB_RESERVATION_VERIFY_KEY_PATH = Join-Path $keyDir "issuer.public.pem"
 $env:WALLET_PROVIDER = "simulated"
 $env:MB_DATABASE_PATH = Join-Path $PWD "data\bridge-windows-demo.sqlite"
+npm.cmd run reservation:key -- create --private "$env:MB_RESERVATION_SIGNING_KEY_PATH" --public "$env:MB_RESERVATION_VERIFY_KEY_PATH"
+npm.cmd run reservation:key -- bind --database "$env:MB_DATABASE_PATH" --public "$env:MB_RESERVATION_VERIFY_KEY_PATH" --mode simulated
+npm.cmd run zk:reservation:prepare
+npm.cmd run zk:reservation:setup
 npm.cmd run dev
 ```
 
-Na **Visão geral**, o painel **Prova privada de saldos (ZK)** permite gerar, verificar e testar uma adulteração da prova da conta aberta. O preparo usa um artefato público com hashes fixados e reproduz a chave verificadora; não exige Nargo, Bash ou WSL. A primeira execução pode baixar parâmetros públicos. Veja [o preparo e os limites do ZK](../README.md#demonstração-zk-de-um-snapshot).
+O par de chaves é criado uma vez. Nas próximas sessões, configure os mesmos caminhos e execute `npm.cmd run dev`; `create` recusa sobrescrita. Use uma pasta pessoal com ACL privada. Copie apenas `issuer.public.pem` para o avaliador.
+
+No detalhe de uma transferência, o painel de comprovante permite registrar a referência esperada, gerar e baixar a prova privada da reserva. Entregue a referência e a chave pública antes do certificado por um canal confiado. O [README explica a verificação independente](../README.md#comprovante-privado-da-reserva). Não exige Nargo, Bash ou WSL; o preparo precisa de internet, enquanto a geração/verificação usam só parâmetros públicos locais validados.
+
+O snapshot experimental da Visão geral continua disponível no simulado. Para prepará-lo também, execute `npm.cmd run zk:setup`; ele usa outro circuito e pode baixar parâmetros públicos na primeira execução.
 
 O WSL citado nos pré-requisitos serve ao script opcional de deploy do contrato com Foundry, não à aplicação ou ao ZK. Não transporte `node_modules` do Linux para o Windows; use a instalação local acima.
 
@@ -115,6 +131,14 @@ Deixe **uma única** linha `WALLET_PROVIDER`. Valide o formato sem expor valores
 ```bash
 npm run preflight:poc
 ```
+
+Configure também `MB_RESERVATION_SIGNING_KEY_PATH` e `MB_RESERVATION_VERIFY_KEY_PATH` com o par local criado no modo simulado. Com o servidor parado, faça o binding do banco Privy, sem transações de rede:
+
+```bash
+npm run reservation:key -- bind --database data/bridge-sepolia.sqlite --public "$MB_RESERVATION_VERIFY_KEY_PATH" --mode privy
+```
+
+Use o mesmo caminho definido em `MB_DATABASE_PATH`, se personalizado. A chave privada permanece fora do repositório e não deve ser projetada. Um banco já vinculado recusa outra chave; restaure a original em vez de substituir a identidade do emissor.
 
 ### 3.3 ETH Sepolia para a tesouraria
 

@@ -11,6 +11,7 @@
     "test": "vitest run",
     "test:watch": "vitest",
     "test:coverage": "vitest run --coverage",
+    "test:coverage:reservation": "node scripts/dev/check-reservation-coverage.mjs",
     "test:api": "node scripts/dev/check-api.mjs",
     "preflight:poc": "node scripts/poc/preflight-poc.mjs",
     "diagnose:sepolia": "node scripts/poc/sepolia-diagnostics.mjs",
@@ -22,7 +23,13 @@
     "zk:export": "node experiments/private-ledger-snapshot/scripts/cli.mjs export",
     "zk:prove": "node experiments/private-ledger-snapshot/scripts/cli.mjs prove",
     "zk:verify": "node experiments/private-ledger-snapshot/scripts/cli.mjs verify",
-    "zk:test": "node --test --test-concurrency=1 experiments/private-ledger-snapshot/tests/*.test.mjs"
+    "zk:test": "node --test --test-concurrency=1 experiments/private-ledger-snapshot/tests/*.test.mjs",
+    "reservation:key": "node scripts/security/reservation-key.mjs",
+    "zk:reservation:prepare": "npm ci --prefix experiments/private-ledger-snapshot --ignore-scripts --no-audit --no-fund && node experiments/private-reservation/scripts/prepare.mjs --cache experiments/private-reservation/.parameters",
+    "zk:reservation:setup": "node experiments/private-reservation/scripts/setup.mjs",
+    "zk:reservation:rebuild": "node experiments/private-reservation/scripts/setup.mjs --rebuild",
+    "zk:reservation:test": "node --test --test-concurrency=1 experiments/private-reservation/tests/*.test.mjs",
+    "zk:reservation:verify": "node experiments/private-reservation/scripts/cli.mjs verify"
   },
   "engines": {
     "node": ">=24.0.0"
@@ -40,6 +47,7 @@
     "@types/react": "19.3.0",
     "@types/react-dom": "19.3.0",
     "@vitest/coverage-v8": "5.1.0",
+    "c8": "12.0.0",
     "typescript": "7.0.2",
     "vitest": "5.1.0"
   },

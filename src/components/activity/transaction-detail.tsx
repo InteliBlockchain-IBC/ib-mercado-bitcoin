@@ -1,16 +1,19 @@
 import type { ReactNode } from "react";
 import type { Transaction } from "@/lib/domain/contracts";
 import { Icon } from "@/components/icon";
+import { ReservationProofPanel } from "@/components/security/reservation-proof-panel";
 import { refundReleased } from "@/lib/client/transfer-notice";
 
 interface TransactionDetailProps {
   tx: Transaction;
   privy: boolean;
   action?: ReactNode;
+  /** Identidade/geração da sessão; ausente desabilita o painel do comprovante. */
+  reservationSessionKey?: string | null;
 }
 
 /** Detalhes expandidos de uma operação: identificadores, hashes, notas de estado e link do explorador. */
-export function TransactionDetail({ tx, privy, action }: TransactionDetailProps) {
+export function TransactionDetail({ tx, privy, action, reservationSessionKey }: TransactionDetailProps) {
   const showsRefundNote = refundReleased(tx) && !/O valor reservado foi devolvido/i.test(tx.failureReason ?? "");
   return (
     <div className="transaction-detail">
@@ -38,6 +41,9 @@ export function TransactionDetail({ tx, privy, action }: TransactionDetailProps)
         <p className="detail-note">A rede ainda não deu evidência suficiente. O valor segue reservado até a conciliação.</p>
       ) : null}
       {action}
+      {reservationSessionKey ? (
+        <ReservationProofPanel operationId={tx.id} sessionKey={reservationSessionKey}/>
+      ) : null}
       {tx.explorerUrl ? (
         <a className="text-link" href={tx.explorerUrl} target="_blank" rel="noreferrer">Ver no explorador <Icon name="external" size={14}/></a>
       ) : (

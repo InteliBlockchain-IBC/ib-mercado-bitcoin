@@ -14,6 +14,7 @@ interface TransfersViewProps {
   transactions: Transaction[];
   privyMode: boolean;
   renderTxAction?: RenderTransactionAction;
+  reservationSessionKey?: string | null;
   onChangeView: (view: View) => void;
 }
 
@@ -25,6 +26,7 @@ export function TransfersView({
   transactions,
   privyMode,
   renderTxAction,
+  reservationSessionKey,
   onChangeView,
 }: TransfersViewProps) {
   return (
@@ -42,7 +44,7 @@ export function TransfersView({
           <h2>Transferências recentes</h2>
           <button className="text-link" onClick={() => onChangeView("activity")}>Ver todas <Icon name="arrow" size={15}/></button>
         </div>
-        <TransactionList transactions={transactions} compact privy={privyMode} renderAction={renderTxAction}/>
+        <TransactionList transactions={transactions} compact privy={privyMode} renderAction={renderTxAction} reservationSessionKey={reservationSessionKey}/>
       </section>
     </>
   );

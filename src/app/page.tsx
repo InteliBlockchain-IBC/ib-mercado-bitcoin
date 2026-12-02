@@ -42,7 +42,11 @@ export default function Home() {
   const [view, setView] = useState<View>("overview");
   const [confirmReset, setConfirmReset] = useState(false);
   const [activityFilter, setActivityFilter] = useState("all");
+  const [sessionGeneration, setSessionGeneration] = useState(0);
   const activeEmail = state?.user?.email;
+  const reservationSessionKey = state?.user
+    ? `${state.mode}:${state.user.email}:${sessionGeneration}`
+    : null;
   const privyMode = state?.mode === "privy";
   const privyAppId = privyMode ? state?.privyAppId ?? null : null;
   const hasProcessing = state?.transactions.some((transaction) => OPEN_STATUSES.has(transaction.status)) ?? false;
@@ -65,6 +69,7 @@ export default function Home() {
   async function logout() {
     if (await perform("logout", "/api/auth/logout")) {
       if (signer?.authenticated) await signer.logout().catch(() => undefined);
+      setSessionGeneration((current) => current + 1);
       auth.setLoginStep("email"); setView("overview"); setNotice("");
     }
   }
@@ -146,6 +151,7 @@ export default function Home() {
               transactions={state.transactions}
               privyMode={privyMode}
               renderTxAction={renderTxAction}
+              reservationSessionKey={reservationSessionKey}
               onChangeView={changeView}
             />
             {state.user && !privyMode ? <PrivateProofPanel key={state.user.email}/> : null}
@@ -166,6 +172,7 @@ export default function Home() {
             transactions={state.transactions}
             privyMode={privyMode}
             renderTxAction={renderTxAction}
+            reservationSessionKey={reservationSessionKey}
             onChangeView={changeView}
           />
         ) : null}
@@ -174,6 +181,7 @@ export default function Home() {
             transactions={state.transactions}
             privyMode={privyMode}
             renderAction={renderTxAction}
+            reservationSessionKey={reservationSessionKey}
             activityFilter={activityFilter}
             setActivityFilter={setActivityFilter}
           />
@@ -191,6 +199,7 @@ export default function Home() {
             onConfirmResetChange={setConfirmReset}
             onReset={async () => {
               if (await perform("reset", "/api/simulation/reset")) {
+                setSessionGeneration((current) => current + 1);
                 setConfirmReset(false); form.setAmount(""); setNotice("Demonstração reiniciada. O saldo inicial está disponível na conta custodial.");
               }
             }}
