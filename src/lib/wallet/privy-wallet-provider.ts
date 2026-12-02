@@ -17,7 +17,6 @@ import type {
   SmartAccountClient,
   TreasurySender,
   UserOperationReader,
-  UserOperationReceiptLike,
   VerificationResult,
 } from "../chain/index.ts";
 import type { Direction, SignatureRequest } from "../domain/contracts.ts";
@@ -27,6 +26,9 @@ import type { ObservationResult, PersistedOperation, SubmitResult, TransferRoute
 
 type Hex = `0x${string}`;
 const HASH_32 = /^0x[0-9a-fA-F]{64}$/;
+
+/** Verificação independente do receipt e do evento Transfer na rede. */
+type VerifyTransfer = (client: ReceiptReader, expected: ExpectedTransfer) => Promise<VerificationResult>;
 
 export interface PrivyProviderDeps {
   /** Endereço do contrato Mock USDC (6 decimais) em Sepolia. */
@@ -38,16 +40,16 @@ export interface PrivyProviderDeps {
   initialize?: () => Promise<void>;
   broadcast?: (operation: PersistedOperation, signedPayload: string) => Promise<void>;
   /** Injetável em testes; padrão: `verifyTransfer` do módulo chain. */
-  verify?: (client: ReceiptReader, expected: ExpectedTransfer) => Promise<VerificationResult>;
+  verify?: VerifyTransfer;
 }
 
 /**
  * Provider da PoC Sepolia (account abstraction ERC-4337, EntryPoint v0.6, sem paymaster).
  * O endereço operacional do usuário é a Coinbase Smart Account; a EOA embedded Privy é só dona/assinante.
  * - `mb_to_wallet`: a tesouraria (EOA server-side) envia `transfer(smartAccount, units)`; o hash fica `submitted`.
- * - `wallet_to_mb`: a operação fica `awaiting_user_signature` até o browser informar o `userOpHash`
- *   da UserOperation assinada pela EOA embedded; a observação usa o receipt do bundler.
- * Em ambos os sentidos, a liquidação depende de `verifyTransfer` (receipt + evento Transfer exatos).
+ * - `wallet_to_mb`: a operação fica `awaiting_user_signature` até o browser informar o `userOpHash`;
+ *   o bundler só descobre o bundle, e `verifyTransfer` valida independentemente o receipt RPC.
+ * Em ambos os sentidos, a liquidação depende do receipt e do evento `Transfer` exatos.
  */
 export class PrivyWalletProvider implements WalletProvider {
   readonly mode = "privy" as const;
@@ -89,15 +91,15 @@ export class PrivyWalletProvider implements WalletProvider {
   }
 
   route(direction: Direction, walletAddress: string, amountCents: bigint): TransferRoute {
-    const { treasury } = this.deps();
+    const { treasury, token } = this.deps();
     if (!isAddress(walletAddress, { strict: false })) {
       throw new BridgeError("WALLET_INACTIVE", "Vincule a embedded wallet Privy antes de transferir.", 409);
     }
     const wallet = getAddress(walletAddress);
     const treasuryAddress = getAddress(treasury.address);
     return direction === "mb_to_wallet"
-      ? { from: treasuryAddress, to: wallet, amountUnits: centsToUnits(amountCents) }
-      : { from: wallet, to: treasuryAddress, amountUnits: centsToUnits(amountCents) };
+      ? { token, from: treasuryAddress, to: wallet, amountUnits: centsToUnits(amountCents) }
+      : { token, from: wallet, to: treasuryAddress, amountUnits: centsToUnits(amountCents) };
   }
 
   async submit(operation: PersistedOperation): Promise<SubmitResult> {
@@ -132,10 +134,10 @@ export class PrivyWalletProvider implements WalletProvider {
   }
 
   /**
-   * `wallet_to_mb`: 1) receipt da UserOperation no bundler (ausente = pending); 2) `sender` deve ser a
-   * smart account reservada e o EntryPoint o v0.6; 3) `success`; 4) o `Transfer` esperado precisa estar
-   * entre os logs DESTA UserOperation (um bundle pode conter outras do mesmo sender); 5) verificação
-   * independente da transação do bundle via RPC (`verifyTransfer`). Erros de rede propagam (→ unknown).
+   * `wallet_to_mb`: o bundler só descobre a transação do bundle. Confirmação ou
+   * falha terminal exigem o UserOperationEvent v0.6 exato no receipt RPC; a
+   * confirmação também exige um único Transfer no segmento da operação alvo.
+   * Resultados negativos sem esse vínculo mantêm a reserva em `unknown`.
    */
   private async observeUserOperation(operation: PersistedOperation): Promise<ObservationResult> {
     if (!operation.userOpHash || !operation.fromAddress || !operation.toAddress || operation.amountUnits === null) {
@@ -144,21 +146,11 @@ export class PrivyWalletProvider implements WalletProvider {
     const { token, publicClient, userOperations, verify = verifyTransfer } = this.deps();
     const receipt = await userOperations.getUserOperationReceipt(operation.userOpHash as Hex);
     if (!receipt) return { status: "pending" };
-    if (receipt.userOpHash && receipt.userOpHash.toLowerCase() !== operation.userOpHash.toLowerCase()) {
-      throw new Error("Bundler devolveu receipt de outra UserOperation.");
-    }
     const txHash = receipt.receipt?.transactionHash;
     if (typeof txHash !== "string" || !HASH_32.test(txHash)) {
       throw new Error("Receipt da UserOperation sem hash de transação válido.");
     }
     const found = { txHash: txHash.toLowerCase() };
-    if (!isAddressEqual(receipt.sender, operation.fromAddress as Hex)) {
-      return { status: "failed", reason: "UserOperation enviada por outra conta: o sender não é a smart account vinculada.", ...found };
-    }
-    if (receipt.entryPoint && !isAddressEqual(receipt.entryPoint, ENTRY_POINT_V06)) {
-      return { status: "failed", reason: "UserOperation processada por um EntryPoint inesperado.", ...found };
-    }
-    if (!receipt.success) return { status: "failed", reason: "UserOperation revertida no EntryPoint.", ...found };
 
     const expected: ExpectedTransfer = {
       txHash: txHash as Hex,
@@ -168,14 +160,23 @@ export class PrivyWalletProvider implements WalletProvider {
       units: operation.amountUnits,
       chainId: SEPOLIA_CHAIN_ID,
     };
-    const scoped = await verifyTransfer(userOperationLogsReader(receipt), expected);
-    if (scoped.status !== "confirmed") {
-      return { status: "failed", reason: "A UserOperation não emitiu o Transfer esperado (token, origem, destino ou valor divergentes).", ...found };
-    }
-    const result = await verify(publicClient, expected);
+    const result = await verify(publicClient, {
+      ...expected,
+      userOperation: {
+        hash: operation.userOpHash as Hex,
+        sender: operation.fromAddress as Hex,
+        entryPoint: ENTRY_POINT_V06,
+      },
+    });
     if (result.status === "confirmed") return { status: "confirmed", ...found };
-    if (result.status === "failed") return { status: "failed", reason: result.reason, ...found };
-    return { status: "pending", ...found };
+    if (result.status === "failed") {
+      if (result.failureEvidence !== "user_operation") {
+        throw new Error("A falha observada não está atribuída à UserOperation esperada; a reserva permanece até conciliação.");
+      }
+      return { status: "failed", reason: result.reason, ...found };
+    }
+    // O hash indicado pelo bundler só vira evidência persistida após uma conclusão independente.
+    return { status: "pending" };
   }
 
   signatureRequest(operation: PersistedOperation): SignatureRequest | null {
@@ -193,17 +194,6 @@ export class PrivyWalletProvider implements WalletProvider {
   }
 }
 
-/** Expõe somente os logs da UserOperation ao `verifyTransfer` (a rede é checada na verificação via RPC). */
-function userOperationLogsReader(receipt: UserOperationReceiptLike): ReceiptReader {
-  return {
-    getChainId: async () => SEPOLIA_CHAIN_ID,
-    getTransactionReceipt: async () => ({
-      status: "success",
-      blockNumber: receipt.receipt.blockNumber,
-      logs: receipt.logs,
-    }),
-  };
-}
 
 export function createPrivyWalletProvider(env: NodeJS.ProcessEnv = process.env): PrivyWalletProvider {
   // Construção preguiçosa: a configuração Sepolia só é lida na primeira operação real.

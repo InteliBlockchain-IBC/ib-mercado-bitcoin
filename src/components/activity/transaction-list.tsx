@@ -13,9 +13,10 @@ interface TransactionListProps {
   compact?: boolean;
   privy?: boolean;
   renderAction?: RenderTransactionAction;
+  reservationSessionKey?: string | null;
 }
 
-export function TransactionList({ transactions, compact = false, privy = false, renderAction }: TransactionListProps) {
+export function TransactionList({ transactions, compact = false, privy = false, renderAction, reservationSessionKey }: TransactionListProps) {
   const [expanded, setExpanded] = useState<string | null>(null);
   if (!transactions.length) {
     return (
@@ -57,7 +58,7 @@ export function TransactionList({ transactions, compact = false, privy = false, 
             <span className="transaction-date">{formatTime(tx.createdAt)}</span>
             <Icon name="chevron" size={16} className={expanded === tx.id ? "rotated" : ""}/>
           </button>
-          {expanded === tx.id ? <TransactionDetail tx={tx} privy={privy} action={renderAction?.(tx)}/> : null}
+          {expanded === tx.id ? <TransactionDetail tx={tx} privy={privy} action={renderAction?.(tx)} reservationSessionKey={reservationSessionKey}/> : null}
         </div>
       ))}
     </div>

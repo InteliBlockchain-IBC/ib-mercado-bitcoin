@@ -2,7 +2,7 @@
 
 ## Uso previsto
 
-Esta aplicação é uma base acadêmica local. Conta, autenticação, carteira, saldos e liquidação são simulados. Um endereço gerado pelo simulador não equivale a uma carteira controlada pelo usuário. Não envie ativos a ele.
+Esta aplicação é uma base acadêmica local. No modo simulado, conta, autenticação, carteira, saldos e liquidação usam dados fictícios. Um endereço gerado pelo simulador não equivale a uma carteira controlada pelo usuário. O modo Privy usa smart accounts e Mock USDC na testnet Sepolia; o login da conta MB continua sendo uma demonstração.
 
 O projeto não é uma plataforma oficial do Mercado Bitcoin e não acessa APIs privadas do parceiro. Não está preparado para dinheiro real, mainnet ou exposição pública sem trabalho adicional. O TAP condiciona divulgação pública com marca à autorização do parceiro; a execução local desta base não concede essa autorização.
 
@@ -15,6 +15,8 @@ O projeto não é uma plataforma oficial do Mercado Bitcoin e não acessa APIs p
 - O cliente nunca determina que uma transação foi confirmada em uma blockchain real. Controles de resultado pertencem exclusivamente ao simulador.
 - Valores vêm como strings decimais. A conversão para unidades mínimas usa inteiros; rejeite notações ambíguas, valores negativos e resultados iguais a zero.
 - Não coloque seed phrases, chaves privadas, tokens de acesso ou credenciais de RPC no frontend, em exemplos versionados ou nos logs. Em particular, `PRIVY_APP_SECRET`, `PIMLICO_API_KEY` e `TREASURY_PRIVATE_KEY` ficam exclusivamente no ambiente do servidor; `NEXT_PUBLIC_` é proibido para esses valores.
+- O vínculo completo entre conta, smart account e EOA dona é imutável. Repetir o mesmo par é idempotente; trocar endereços exige intervenção fora desta PoC. Um vínculo antigo sem dona só pode ser completado mantendo a smart account já gravada.
+- O stream SSE revalida a sessão antes de enviar estado e nos heartbeats. Logout, expiração ou mudança de conta encerram a conexão; uma sessão revogada não continua recebendo saldos por um stream aberto.
 
 ## Integridade do ledger
 
@@ -22,7 +24,7 @@ As operações que reservam, liquidam ou estornam precisam ser atômicas. Uma fa
 
 A chave de idempotência identifica uma tentativa lógica. Repetir a chave com outro valor ou sentido deve gerar conflito, não reaproveitar silenciosamente a operação anterior. A unicidade do hash confirmado impede que duas requisições distintas creditem o mesmo recebimento.
 
-O destino só recebe crédito depois da confirmação. Em falha, a origem recupera a reserva uma única vez. A reconciliação inclui as reservas para detectar perdas durante o processamento.
+O destino só recebe crédito depois da confirmação. Uma falha comprovada libera a reserva da origem uma única vez. Recibo ausente, rede divergente ou evento incompatível mantêm a observação; no timeout, o estado passa a `unknown`, sem estorno. A reconciliação inclui as reservas para detectar perdas durante o processamento.
 
 Os testes mínimos devem cobrir saldo insuficiente, valor inválido, truncamento, sucesso nos dois sentidos, falha com estorno, repetição de confirmação, repetição de requisição e conservação do total.
 
@@ -49,14 +51,34 @@ Na confirmação, validar simultaneamente rede, contrato, sucesso do receipt, as
 - O proxy exige sessão autenticada, mesma origem e modo privy; aceita apenas a allowlist de métodos (bundler ERC-4337 e leituras). Métodos de escrita direta (`eth_sendRawTransaction`, `eth_sendTransaction`), assinatura e depuração (`debug_*`) respondem `-32601`. Corpo limitado a 64 KB, lote a 20 itens e 240 chamadas/minuto por conta (memória do processo; reinicia com o servidor).
 - O proxy verifica se o `sender` corresponde à smart account da sessão e se o EntryPoint é v0.6. Para `eth_sendUserOperation`, o endpoint da transferência também verifica o calldata esperado, calcula o hash e persiste a operação assinada antes de o worker enviá-la.
 - Leituras (`eth_call`, `eth_getBalance` etc.) aceitam qualquer endereço Sepolia: consomem cota do Alchemy, limitada pelo rate limit, mas não alteram estado.
-- O `userOpHash` calculado no servidor identifica a operação: a liquidação exige receipt do bundler com `sender` correto e `success`, o `Transfer` exato entre os logs da própria UserOperation (evita reaproveitar o `Transfer` de outra UserOperation do mesmo bundle) e verificação independente da transação do bundle via RPC. `user_op_hash` é único no banco.
+- O `userOpHash` calculado no servidor identifica a operação: o bundler apenas descobre o bundle. O servidor exige identidades de transação/bloco coerentes, logs não removidos em ordem de `logIndex` e calldata canônico de `handleOps` no EntryPoint v0.6 contendo uma operação cujo hash calculado e sender correspondam ao vínculo esperado. O receipt precisa conter um único `BeforeExecution` e o `UserOperationEvent` correspondente, em formas canônicas. `success: true` só confirma com exatamente o `Transfer` reservado no segmento daquela UserOperation; `success: false` exato libera a reserva uma vez somente no fluxo durável vinculado pelo payload assinado. Linhas AA legadas vinculadas apenas por hash permanecem `unknown`, com reserva retida para conciliação manual; confirmação positiva exata continua possível. `handleAggregatedOps` permanece indeterminado. `user_op_hash` é único no banco.
 
 ### Limitações conhecidas (reconciliação manual)
 
-Uma operação sem recibo pode permanecer em `unknown` com a reserva mantida. Verifique o hash na rede antes de qualquer ajuste manual. Em bancos Privy antigos, operações abertas sem hash também podem exigir conciliação.
+Uma operação sem recibo pode permanecer em `unknown` com a reserva mantida. Verifique a rede antes de qualquer ajuste manual. Em bancos Privy antigos, operações abertas sem hash também podem exigir conciliação. UserOperations `wallet_to_mb` assinadas no browser são retransmitidas no máximo três vezes; após o limite, o payload é removido, a reserva continua em `unknown` e a observação passa para uma cadência reduzida.
+
+No fluxo AA, o hash da transação do bundle vem inicialmente do bundler e só é persistido após uma conclusão independente. Um revert dessa transação, sozinho, não prova que ela continha a UserOperation reservada. Destino, calldata, identidades ou eventos divergentes permanecem indeterminados, com a reserva mantida; um `UserOperationEvent` alvo exato com `success: false`, dentro de uma chamada direta `handleOps` suportada, é a exceção terminal apenas para reservas duráveis vinculadas pelo payload assinado. Metadados ou logs fornecidos apenas pelo bundler não confirmam nem estornam. Um RPC malicioso com evidência inteiramente coerente permanece um limite arquitetural de confiança.
+
+## Prova privada de snapshot
+
+O experimento ZK aceita apenas o ledger simulado, com total inicial de 10.000 Mock USDC. A captura pela CLI abre o SQLite em modo somente leitura e consulta modo e saldos na mesma transação, sem iniciar observadores nem ler credenciais. Na interface, a conta vem da sessão autenticada e os seis compartimentos são capturados da mesma linha de saldo pelo ledger existente.
+
+O witness contém quatro saldos inteiros em centavos, dois restos em micros e um salt aleatório de 32 bytes. O circuito verifica limites, conservação do total e SHA-256 de uma codificação binária fixa de 148 bytes, que também inclui domínio, snapshot e ambiente. Os testes comparam o hash nativo do Noir com vetores SHA-256 externos ao circuito.
+
+O verificador usa uma chave local fixada por hash e uma referência pública recebida antes da prova. O envelope não pode fornecer sua própria chave ou ativar modo sem ZK. Na CLI, arquivos têm limite de tamanho e destinos são publicados por hardlink sem sobrescrita. Leituras recusam links simbólicos e conferem a identidade do arquivo aberto, inclusive em plataformas sem `O_NOFOLLOW`. O witness recebe permissão `0600` em POSIX; no Windows, herda as ACLs da pasta, que deve ser pessoal e não compartilhada. A prova não deve ser publicada junto com o witness ou com o salt.
+
+O preparo portátil verifica os hashes das fontes e do artefato público, com ABI e bytecode, e reproduz a chave verificadora. A normalização LF/CRLF permite o checkout Windows sem alterar os pins. O circuito compilado não contém saldos, salt ou outros dados privados. A reconstrução completa com Nargo continua disponível no Linux x64; o Windows executa o prover e o verificador reais pelo backend WASM do mesmo SDK.
+
+A interface guarda a referência pública antes de solicitar a geração. O witness fica em memória no servidor, vinculado à sessão, com captura limitada a cinco minutos e consumo único. As três rotas `POST /api/security/snapshot`, `/api/security/snapshot/prove` e `/api/security/snapshot/verify` exigem sessão, origem permitida e modo simulado. O servidor revalida a sessão depois do trabalho assíncrono; respostas usam `no-store` e não incluem witness, salt ou distribuição dos saldos.
+
+Captura e geração têm limite de dois pedidos por minuto por conta; verificação, doze. Há no máximo 32 capturas pendentes e um subprocesso criptográfico ativo por servidor, com prazo de 60 segundos. O subprocesso recebe apenas a entrada necessária, sem herdar credenciais do ambiente. O resultado público passa por canal separado dos logs, com tamanho limitado. Falha operacional não conta como prova inválida ou adulteração detectada. Esses controles são locais a uma instância; não substituem proteção para exposição pública.
+
+ZK permite verificar essas regras sem conhecer a distribuição dos saldos. Um compromisso isolado permitiria detectar troca posterior dos dados, mas exigiria revelar sua abertura para conferir a soma. Assinaturas poderiam autenticar um emissor; não comprovariam a regra contábil. Nenhuma dessas técnicas assegura a veracidade dos dados de origem ou a completude de um histórico sem evidência externa.
+
+Esta prova não atesta identidade, atualidade, solvência, reservas externas, autenticidade ou completude do histórico. O total fixo não pode ser anunciado como patrimônio ou passivo do Mercado Bitcoin. Um banco adulterado pode conter outros números que satisfaçam as mesmas regras. Recompilar ou trocar a chave exige revisar os pins; aceitar automaticamente os hashes enviados pelo produtor anularia esse controle. A toolchain usa CRS e depende de suas hipóteses criptográficas e de distribuição; o experimento não teve auditoria criptográfica independente.
 
 ## Persistência local
 
 O banco contém dados de demonstração e fica fora do controle de versão. Reiniciar o servidor preserva os dados. Redefinir a demonstração apaga as operações da conta autenticada, restaura os saldos e desativa sua carteira; a sessão permanece ativa. O controle de reset deve informar esse efeito. SQLite local atende desenvolvimento em uma única instância. Para execução distribuída, substituir por armazenamento compartilhado com transações e restrições equivalentes.
 
-Autenticação de produção, limitação de tentativas, envio de e-mail, recuperação de carteira, KYC/AML e auditoria formal não fazem parte desta base. O TAP também exclui várias dessas entregas; elas não devem ser anunciadas como implementadas.
+Autenticação de produção, limitação geral de tentativas, envio de e-mail, recuperação de carteira, KYC/AML e auditoria formal não fazem parte desta base. O limite específico de três retransmissões de uma UserOperation não substitui esses controles. O TAP também exclui várias dessas entregas; elas não devem ser anunciadas como implementadas.

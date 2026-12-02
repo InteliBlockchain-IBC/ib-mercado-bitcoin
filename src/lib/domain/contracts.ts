@@ -56,8 +56,8 @@ export interface Transaction {
   /** Igual a `txHash`; mantido por compatibilidade. */
   hash: string | null;
   /**
-   * Hash da transação Sepolia (somente modo privy): da tesouraria em `mb_to_wallet`; em
-   * `wallet_to_mb`, do bundle que incluiu a UserOperation, conhecido após o receipt do bundler.
+   * Hash da transação Sepolia (somente modo privy): da tesouraria em `mb_to_wallet`;
+   * em `wallet_to_mb`, do bundle confirmado por receipt RPC independente.
    */
   txHash: string | null;
   /** https://sepolia.etherscan.io/tx/<txHash>, quando há hash de transação. */

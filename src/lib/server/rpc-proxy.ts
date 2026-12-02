@@ -176,24 +176,4 @@ function scrubData(data: unknown): unknown {
   }
 }
 
-/** Janela fixa por chave (conta). Instância única por processo, como o ledger SQLite. */
-export class FixedWindowRateLimiter {
-  private readonly windows = new Map<string, { start: number; count: number }>();
-
-  constructor(private readonly limit: number, private readonly windowMs: number) {}
-
-  take(key: string, amount = 1, now = Date.now()): boolean {
-    const current = this.windows.get(key);
-    if (!current || now - current.start >= this.windowMs) {
-      if (this.windows.size > 10_000) this.prune(now);
-      this.windows.set(key, { start: now, count: amount });
-      return amount <= this.limit;
-    }
-    current.count += amount;
-    return current.count <= this.limit;
-  }
-
-  private prune(now: number): void {
-    for (const [key, window] of this.windows) if (now - window.start >= this.windowMs) this.windows.delete(key);
-  }
-}
+export { FixedWindowRateLimiter } from "./rate-limiter.ts";

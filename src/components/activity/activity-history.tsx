@@ -7,13 +7,14 @@ interface ActivityHistoryProps {
   transactions: Transaction[];
   privyMode: boolean;
   renderAction?: RenderTransactionAction;
+  reservationSessionKey?: string | null;
   /** Filtro mantido pela página para sobreviver à troca de abas. */
   activityFilter: string;
   setActivityFilter: (filter: string) => void;
 }
 
 /** Histórico completo de operações com filtro por estado (aba "Atividade"). */
-export function ActivityHistory({ transactions, privyMode, renderAction, activityFilter, setActivityFilter }: ActivityHistoryProps) {
+export function ActivityHistory({ transactions, privyMode, renderAction, reservationSessionKey, activityFilter, setActivityFilter }: ActivityHistoryProps) {
   const filteredTransactions = transactions.filter((tx) => activityFilter === "all" || tx.status === activityFilter);
   return (
     <section className="panel activity-panel full-activity">
@@ -37,7 +38,7 @@ export function ActivityHistory({ transactions, privyMode, renderAction, activit
         </select></label>
       </div>
       {filteredTransactions.length || !transactions.length ? (
-        <TransactionList transactions={filteredTransactions} privy={privyMode} renderAction={renderAction}/>
+        <TransactionList transactions={filteredTransactions} privy={privyMode} renderAction={renderAction} reservationSessionKey={reservationSessionKey}/>
       ) : (
         <div className="empty-state">
           <Icon name="activity" size={26}/>

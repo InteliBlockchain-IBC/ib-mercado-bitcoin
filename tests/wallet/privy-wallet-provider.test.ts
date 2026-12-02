@@ -89,8 +89,8 @@ test("dependência @privy-io/server-auth está instalada e expõe PrivyClient", 
 test("route fixa origem, destino e unidades de 6 decimais em cada sentido", () => {
   const { provider } = makeProvider();
   assert.equal(provider.mode, "privy");
-  assert.deepEqual(provider.route("mb_to_wallet", USER.toLowerCase(), 1_250n), { from: TREASURY, to: USER, amountUnits: 12_500_000n });
-  assert.deepEqual(provider.route("wallet_to_mb", USER, 1n), { from: USER, to: TREASURY, amountUnits: 10_000n });
+  assert.deepEqual(provider.route("mb_to_wallet", USER.toLowerCase(), 1_250n), { token: TOKEN, from: TREASURY, to: USER, amountUnits: 12_500_000n });
+  assert.deepEqual(provider.route("wallet_to_mb", USER, 1n), { token: TOKEN, from: USER, to: TREASURY, amountUnits: 10_000n });
   assert.throws(() => provider.route("mb_to_wallet", "not-an-address", 1n), (e: unknown) => e instanceof BridgeError && e.code === "WALLET_INACTIVE");
 });
 
@@ -120,7 +120,7 @@ const returning = (overrides: Partial<PersistedOperation> = {}) => operation({
   direction: "wallet_to_mb", fromAddress: USER, toAddress: TREASURY, txHash: null, userOpHash: USER_OP, ...overrides,
 });
 
-test("wallet_to_mb: observação pelo receipt do bundler", async () => {
+test("wallet_to_mb: bundler descobre o bundle e o receipt RPC decide", async () => {
   // Sem userOpHash ou sem receipt: pending, sem verificação.
   const none = makeProvider();
   assert.deepEqual(await none.provider.observe(returning({ userOpHash: null })), { status: "pending" });
@@ -129,28 +129,63 @@ test("wallet_to_mb: observação pelo receipt do bundler", async () => {
   assert.deepEqual(none.getUserOperationReceipt.mock.calls, [[USER_OP]]);
   assert.equal(none.verify.mock.calls.length, 0);
 
-  // Receipt ok: verifyTransfer na tx do bundle, origem = smart account.
+  // Teste de orquestração: `verify` é injetado; o vínculo real evento/segmento vive em privy-observation.
   const ok = makeProvider({ status: "confirmed", blockNumber: 5n }, userOpReceipt());
   assert.deepEqual(await ok.provider.observe(returning()), { status: "confirmed", txHash: BUNDLE_TX });
-  assert.deepEqual(ok.verify.mock.calls[0][1], { txHash: BUNDLE_TX, token: TOKEN, from: USER, to: TREASURY, units: 12_500_000n, chainId: 11155111 });
+  assert.deepEqual(ok.verify.mock.calls[0][1], {
+    txHash: BUNDLE_TX,
+    token: TOKEN,
+    from: USER,
+    to: TREASURY,
+    units: 12_500_000n,
+    chainId: 11155111,
+    userOperation: { hash: USER_OP, sender: USER, entryPoint: ENTRY_POINT_V06 },
+  });
 
-  const pendingRpc = makeProvider({ status: "pending" }, userOpReceipt());
-  assert.deepEqual(await pendingRpc.provider.observe(returning()), { status: "pending", txHash: BUNDLE_TX });
+  const untrustedBundlerMetadata = userOpReceipt({
+    userOpHash: BUNDLE_TX,
+    sender: OWNER,
+    entryPoint: OWNER,
+    success: false,
+    logs: [],
+  });
+  const confirmedByRpc = makeProvider(
+    { status: "confirmed", blockNumber: 5n },
+    untrustedBundlerMetadata,
+  );
+  assert.deepEqual(
+    await confirmedByRpc.provider.observe(returning()),
+    { status: "confirmed", txHash: BUNDLE_TX },
+    "metadados do bundler não substituem o receipt RPC vinculado ao EntryPoint",
+  );
 
-  const reverted = makeProvider(undefined, userOpReceipt({ success: false }));
-  assert.deepEqual(await reverted.provider.observe(returning()), { status: "failed", reason: "UserOperation revertida no EntryPoint.", txHash: BUNDLE_TX });
-  assert.equal(reverted.verify.mock.calls.length, 0);
+  const pendingRpc = makeProvider({ status: "pending" }, untrustedBundlerMetadata);
+  assert.deepEqual(await pendingRpc.provider.observe(returning()), { status: "pending" });
 
-  const wrongSender = makeProvider(undefined, userOpReceipt({ sender: OWNER }));
-  const result = await wrongSender.provider.observe(returning());
-  assert.equal(result.status, "failed");
-  assert.equal(wrongSender.verify.mock.calls.length, 0);
+  const failedRpc = makeProvider(
+    {
+      status: "failed",
+      reason: "UserOperation revertida pelo EntryPoint.",
+      failureEvidence: "user_operation",
+    },
+    userOpReceipt(),
+  );
+  assert.deepEqual(await failedRpc.provider.observe(returning()), {
+    status: "failed",
+    reason: "UserOperation revertida pelo EntryPoint.",
+    txHash: BUNDLE_TX,
+  });
 
-  const wrongAmount = makeProvider(undefined, userOpReceipt());
-  assert.equal((await wrongAmount.provider.observe(returning({ amountUnits: 1n }))).status, "failed", "Transfer da UserOperation precisa bater o valor");
-
-  await assert.rejects(() => makeProvider(undefined, new Error("bundler fora do ar")).provider.observe(returning()), /bundler fora do ar/);
-  await assert.rejects(() => makeProvider(undefined, userOpReceipt({ userOpHash: BUNDLE_TX })).provider.observe(returning()), /outra UserOperation/);
+  await assert.rejects(
+    () => makeProvider(undefined, new Error("bundler fora do ar")).provider.observe(returning()),
+    /bundler fora do ar/,
+  );
+  await assert.rejects(
+    () => makeProvider(undefined, userOpReceipt({
+      receipt: { transactionHash: "0x123" as Hex, blockNumber: 5n },
+    })).provider.observe(returning()),
+    /hash de transação válido/,
+  );
 });
 
 test("deriveSmartAccountAddress usa a factory Coinbase v1 (EntryPoint v0.6) via eth_call, sem rede real", async () => {
@@ -186,7 +221,14 @@ test("observe verifica token, origem, destino, valor e chainId persistidos", asy
 });
 
 test("observe mapeia failed/pending e propaga erro transitório", async () => {
-  assert.deepEqual(await makeProvider({ status: "failed", reason: "revertida" }).provider.observe(operation()), { status: "failed", reason: "revertida" });
+  assert.deepEqual(
+    await makeProvider({
+      status: "failed",
+      reason: "revertida",
+      failureEvidence: "transaction",
+    }).provider.observe(operation()),
+    { status: "failed", reason: "revertida" },
+  );
   assert.deepEqual(await makeProvider({ status: "pending" }).provider.observe(operation()), { status: "pending" });
   await assert.rejects(() => makeProvider(new Error("RPC fora do ar")).provider.observe(operation()), /RPC fora do ar/);
   const { provider, verify } = makeProvider();

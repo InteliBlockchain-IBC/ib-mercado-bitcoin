@@ -33,6 +33,7 @@ import { SignButton } from "@/components/privy/sign-button";
 import { SignatureAlert } from "@/components/privy/signature-alert";
 import { TransferForm } from "@/components/transfer/transfer-form";
 import { WalletActivationPanel } from "@/components/transfer/wallet-activation-panel";
+import { PrivateProofPanel } from "@/components/security/private-proof-panel";
 import { OverviewView } from "@/components/views/overview-view";
 import { TransfersView } from "@/components/views/transfers-view";
 
@@ -41,7 +42,11 @@ export default function Home() {
   const [view, setView] = useState<View>("overview");
   const [confirmReset, setConfirmReset] = useState(false);
   const [activityFilter, setActivityFilter] = useState("all");
+  const [sessionGeneration, setSessionGeneration] = useState(0);
   const activeEmail = state?.user?.email;
+  const reservationSessionKey = state?.user
+    ? `${state.mode}:${state.user.email}:${sessionGeneration}`
+    : null;
   const privyMode = state?.mode === "privy";
   const privyAppId = privyMode ? state?.privyAppId ?? null : null;
   const hasProcessing = state?.transactions.some((transaction) => OPEN_STATUSES.has(transaction.status)) ?? false;
@@ -64,6 +69,7 @@ export default function Home() {
   async function logout() {
     if (await perform("logout", "/api/auth/logout")) {
       if (signer?.authenticated) await signer.logout().catch(() => undefined);
+      setSessionGeneration((current) => current + 1);
       auth.setLoginStep("email"); setView("overview"); setNotice("");
     }
   }
@@ -122,30 +128,34 @@ export default function Home() {
           />
         ) : null}
         {view === "overview" ? (
-          <OverviewView
-            custodialCard={<CustodialCard available={state.balances.custodialAvailable} reserved={state.balances.custodialReserved}/>}
-            walletCard={(
-              <WalletCard
-                wallet={state.wallet}
-                available={state.balances.walletAvailable}
-                reserved={state.balances.walletReserved}
-                privyMode={privyMode}
-                ownerAddress={privy.ownerAddress}
-                aaStatus={privy.aaStatus}
-                copied={copied}
-                busy={busy}
-                onCopyAddress={copyAddress}
-                onActivate={async () => { if (await perform("activate", "/api/wallet/activate")) setNotice("Wallet simulada ativada. O endereço é fictício e não recebe ativos reais."); }}
-                connectWalletButton={connectWalletButton("button secondary small activate-wallet")}
-              />
-            )}
-            transferForm={transferForm}
-            reconciliationPanel={reconciliationPanel}
-            transactions={state.transactions}
-            privyMode={privyMode}
-            renderTxAction={renderTxAction}
-            onChangeView={changeView}
-          />
+          <>
+            <OverviewView
+              custodialCard={<CustodialCard available={state.balances.custodialAvailable} reserved={state.balances.custodialReserved}/>}
+              walletCard={(
+                <WalletCard
+                  wallet={state.wallet}
+                  available={state.balances.walletAvailable}
+                  reserved={state.balances.walletReserved}
+                  privyMode={privyMode}
+                  ownerAddress={privy.ownerAddress}
+                  aaStatus={privy.aaStatus}
+                  copied={copied}
+                  busy={busy}
+                  onCopyAddress={copyAddress}
+                  onActivate={async () => { if (await perform("activate", "/api/wallet/activate")) setNotice("Wallet simulada ativada. O endereço é fictício e não recebe ativos reais."); }}
+                  connectWalletButton={connectWalletButton("button secondary small activate-wallet")}
+                />
+              )}
+              transferForm={transferForm}
+              reconciliationPanel={reconciliationPanel}
+              transactions={state.transactions}
+              privyMode={privyMode}
+              renderTxAction={renderTxAction}
+              reservationSessionKey={reservationSessionKey}
+              onChangeView={changeView}
+            />
+            {state.user && !privyMode ? <PrivateProofPanel key={state.user.email}/> : null}
+          </>
         ) : null}
         {view === "transfers" ? (
           <TransfersView
@@ -162,6 +172,7 @@ export default function Home() {
             transactions={state.transactions}
             privyMode={privyMode}
             renderTxAction={renderTxAction}
+            reservationSessionKey={reservationSessionKey}
             onChangeView={changeView}
           />
         ) : null}
@@ -170,6 +181,7 @@ export default function Home() {
             transactions={state.transactions}
             privyMode={privyMode}
             renderAction={renderTxAction}
+            reservationSessionKey={reservationSessionKey}
             activityFilter={activityFilter}
             setActivityFilter={setActivityFilter}
           />
@@ -187,6 +199,7 @@ export default function Home() {
             onConfirmResetChange={setConfirmReset}
             onReset={async () => {
               if (await perform("reset", "/api/simulation/reset")) {
+                setSessionGeneration((current) => current + 1);
                 setConfirmReset(false); form.setAmount(""); setNotice("Demonstração reiniciada. O saldo inicial está disponível na conta custodial.");
               }
             }}

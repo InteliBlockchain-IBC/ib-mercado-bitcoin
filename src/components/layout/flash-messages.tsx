@@ -7,7 +7,7 @@ interface FlashMessagesProps {
   onDismissNotice: () => void;
 }
 
-/** Mensagem de erro (alerta) e aviso de sucesso (região `aria-live`). */
+/** Erros exigem atenção; avisos informativos não afirmam sucesso financeiro. */
 export function FlashMessages({ error, notice, onDismissError, onDismissNotice }: FlashMessagesProps) {
   return (
     <>
@@ -20,8 +20,8 @@ export function FlashMessages({ error, notice, onDismissError, onDismissNotice }
       ) : null}
       <div aria-live="polite" aria-atomic="true">
         {notice ? (
-          <div className="message message-success">
-            <Icon name="check" size={18}/>
+          <div className="message message-notice">
+            <Icon name="info" size={18}/>
             <span>{notice}</span>
             <button type="button" aria-label="Fechar aviso" onClick={onDismissNotice}><Icon name="close" size={16}/></button>
           </div>

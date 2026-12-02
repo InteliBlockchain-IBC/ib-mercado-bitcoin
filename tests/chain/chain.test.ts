@@ -30,6 +30,7 @@ const FROM = "0x2222222222222222222222222222222222222222" as const;
 const TO = "0x3333333333333333333333333333333333333333" as const;
 const STRANGER = "0x4444444444444444444444444444444444444444" as const;
 const HASH = `0x${"ab".repeat(32)}` as const;
+const BLOCK_HASH = `0x${"ef".repeat(32)}` as const;
 
 it("valida rede, bytecode e decimais do contrato antes do uso", async () => {
   function client(chainId: number, code: string, decimals: number) {
@@ -49,7 +50,7 @@ it("valida rede, bytecode e decimais do contrato antes do uso", async () => {
 });
 
 type Receipt = Awaited<ReturnType<ReceiptReader["getTransactionReceipt"]>>;
-type Log = Receipt["logs"][number];
+type Log = Pick<Receipt["logs"][number], "address" | "topics" | "data">;
 
 function transferLog(opts: {
   address?: `0x${string}`;
@@ -71,16 +72,26 @@ function transferLog(opts: {
 
 function fakeReader(opts: {
   chainId?: number;
-  receipt?: Partial<Receipt>;
+  receipt?: Omit<Partial<Receipt>, "logs"> & { logs?: readonly Log[] };
   error?: unknown;
 }): ReceiptReader {
   return {
     async getChainId() {
       return opts.chainId ?? SEPOLIA;
     },
+    async getTransaction() {
+      return { hash: HASH, blockHash: BLOCK_HASH, blockNumber: 42n, to: TOKEN, input: "0x" as const };
+    },
     async getTransactionReceipt() {
       if (opts.error) throw opts.error;
-      return { status: "success", blockNumber: 42n, logs: [], ...opts.receipt };
+      return {
+        status: "success", transactionHash: HASH, blockHash: BLOCK_HASH, blockNumber: 42n,
+        ...opts.receipt,
+        logs: (opts.receipt?.logs ?? []).map((log, logIndex) => ({
+          blockHash: BLOCK_HASH, blockNumber: 42n, transactionHash: HASH, removed: false,
+          logIndex, ...log,
+        })),
+      };
     },
   };
 }
@@ -108,7 +119,7 @@ describe("verifyTransfer", () => {
   });
 
   it("falha quando a transação reverteu", async () => {
-    const reader = fakeReader({ receipt: { status: "reverted", logs: [transferLog({})] } });
+    const reader = fakeReader({ receipt: { status: "reverted", logs: [] } });
     const result = await verifyTransfer(reader, expected);
     expect(result).toMatchObject({ status: "failed" });
     if (result.status === "failed") expect(result.reason).toMatch(/revertida/);
@@ -119,41 +130,36 @@ describe("verifyTransfer", () => {
     await expect(verifyTransfer(reader, expected)).resolves.toEqual({ status: "pending" });
   });
 
-  it("falha em rede incorreta sem consultar o receipt", async () => {
+  it("fica pendente em rede incorreta sem consultar o receipt", async () => {
     let called = false;
     const reader: ReceiptReader = {
       getChainId: async () => 1,
+      getTransaction: fakeReader({}).getTransaction,
       getTransactionReceipt: async () => {
         called = true;
-        return { status: "success", blockNumber: 1n, logs: [transferLog({})] };
+        return fakeReader({ receipt: { logs: [transferLog({})] } }).getTransactionReceipt({ hash: HASH });
       },
     };
-    const result = await verifyTransfer(reader, expected);
-    expect(result).toMatchObject({ status: "failed" });
-    if (result.status === "failed") expect(result.reason).toMatch(/Rede incorreta/);
+    await expect(verifyTransfer(reader, expected)).resolves.toEqual({ status: "pending" });
     expect(called).toBe(false);
   });
 
-  it("falha quando o Transfer vem de outro contrato", async () => {
+  it("fica pendente quando o Transfer vem de outro contrato", async () => {
     const reader = fakeReader({ receipt: { logs: [transferLog({ address: OTHER_TOKEN })] } });
-    const result = await verifyTransfer(reader, expected);
-    expect(result).toMatchObject({ status: "failed" });
-    if (result.status === "failed") expect(result.reason).toMatch(/Nenhum evento Transfer/);
+    await expect(verifyTransfer(reader, expected)).resolves.toEqual({ status: "pending" });
   });
 
   it.each([
     ["origem", { from: STRANGER }],
     ["destino", { to: STRANGER }],
     ["valor", { value: 999_999n }],
-  ])("falha com %s divergente", async (_label, override) => {
+  ])("fica pendente com %s divergente", async (_label, override) => {
     const reader = fakeReader({ receipt: { logs: [transferLog(override)] } });
-    const result = await verifyTransfer(reader, expected);
-    expect(result).toMatchObject({ status: "failed" });
-    if (result.status === "failed") expect(result.reason).toMatch(/não corresponde/);
+    await expect(verifyTransfer(reader, expected)).resolves.toEqual({ status: "pending" });
   });
 
-  it("falha quando não há logs", async () => {
-    await expect(verifyTransfer(fakeReader({}), expected)).resolves.toMatchObject({ status: "failed" });
+  it("fica pendente quando não há logs", async () => {
+    await expect(verifyTransfer(fakeReader({}), expected)).resolves.toEqual({ status: "pending" });
   });
 
   it("relança outros erros de RPC", async () => {

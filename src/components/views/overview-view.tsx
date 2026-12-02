@@ -13,6 +13,7 @@ interface OverviewViewProps {
   transactions: Transaction[];
   privyMode: boolean;
   renderTxAction?: RenderTransactionAction;
+  reservationSessionKey?: string | null;
   onChangeView: (view: View) => void;
 }
 
@@ -25,6 +26,7 @@ export function OverviewView({
   transactions,
   privyMode,
   renderTxAction,
+  reservationSessionKey,
   onChangeView,
 }: OverviewViewProps) {
   return (
@@ -55,7 +57,7 @@ export function OverviewView({
           </div>
           <button className="text-link" onClick={() => onChangeView("activity")}>Ver atividade <Icon name="arrow" size={15}/></button>
         </div>
-        <TransactionList transactions={transactions} compact privy={privyMode} renderAction={renderTxAction}/>
+        <TransactionList transactions={transactions} compact privy={privyMode} renderAction={renderTxAction} reservationSessionKey={reservationSessionKey}/>
       </section>
     </>
   );

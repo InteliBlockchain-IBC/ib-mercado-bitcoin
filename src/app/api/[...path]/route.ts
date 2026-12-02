@@ -7,6 +7,8 @@ import { getPrivyAuthClient, getSmartAccountDeriver, resolveLinkedSmartAccount }
 import { FixedWindowRateLimiter, proxyJsonRpc, RPC_BODY_LIMIT_BYTES, rpcCallCount } from "../../../lib/server/rpc-proxy.ts";
 import { stateEventStream } from "../../../lib/server/sse.ts";
 import { parseSignedUserOperation } from "../../../lib/chain/smart-account.ts";
+import { snapshotProofService } from "../../../lib/server/snapshot-proof.ts";
+import { reservationProofService } from "../../../lib/server/reservation-proof.ts";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -39,11 +41,12 @@ export async function GET(request: Request): Promise<Response> {
   try {
     const path = routePath(request);
     const ledger = getLedger();
+    if (path.startsWith("/api/security/reservations/")) return reservationProofService().handle(request, ledger);
     if (path === "/api/events") {
-      // SSE: o estado da conta é enviado ao conectar e a cada mudança sinalizada pelo ledger.
-      const accountId = ledger.accountForSession(sessionToken(request));
-      if (!accountId) throw new BridgeError("UNAUTHORIZED", "Entre na conta de demonstração para continuar.", 401);
-      return stateEventStream(ledger, accountId, request.signal);
+      // SSE: o token é revalidado pelo stream antes do primeiro payload e a cada push/heartbeat.
+      const token = sessionToken(request);
+      if (!ledger.accountForSession(token)) throw new BridgeError("UNAUTHORIZED", "Entre na conta de demonstração para continuar.", 401);
+      return stateEventStream(ledger, token, request.signal);
     }
     if (path !== "/api/state") throw new BridgeError("NOT_FOUND", "Endpoint não encontrado.", 404);
     return responseJson(ledger.state(ledger.accountForSession(sessionToken(request))));
@@ -73,6 +76,10 @@ export async function POST(request: Request): Promise<Response> {
     }
     const accountId = ledger.accountForSession(token);
     if (!accountId) throw new BridgeError("UNAUTHORIZED", "Entre na conta de demonstração para continuar.", 401);
+    if (path.startsWith("/api/security/reservations/")) return reservationProofService().handle(request, ledger);
+    if (path === "/api/security/snapshot" || path === "/api/security/snapshot/prove" || path === "/api/security/snapshot/verify") {
+      return snapshotProofService().handle(request, ledger);
+    }
     const transferRpc = TRANSFER_RPC_PATH.exec(path);
     if (path === "/api/rpc" || transferRpc) {
       if (!privy) throw new BridgeError("PRIVY_DISABLED", "O proxy JSON-RPC só está disponível com WALLET_PROVIDER=privy.", 409);

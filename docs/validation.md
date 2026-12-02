@@ -6,14 +6,14 @@ Estado das verificações em 16/11/2026, no branch `feat/poc-sepolia-account-abs
 
 | Verificação | Resultado |
 | --- | --- |
-| `npm test` | **94 testes passaram**, sem rede. Arquivos: `tests/domain/ledger.test.ts`; `tests/wallet/` (`wallet-provider`, `privy-wallet-provider`, `submit`); `tests/chain/chain.test.ts`; `tests/server/` (`http`, `rpc-proxy`, `sse`). |
+| `npm test` | Executa a suíte unitária completa sem rede: domínio/ledger, wallet providers, integração ERC-4337, HTTP, proxy RPC, SSE, certificados de reserva e componentes. |
 | `npm run typecheck` | Passou. |
 | `npm run build` | Build de produção passou. |
 | `npm run test:api` | Exercita a API HTTP de ponta a ponta contra o servidor local (modo simulado): login, ida e volta, reservas, falhas, expiração, idempotência, rede e isolamento entre contas. |
 
 No Windows, rode o Vitest pelo **PowerShell**; no Git Bash a diferença de maiúscula na letra do drive faz a suíte carregar duas vezes ("failed to find the current suite").
 
-Os testes unitários cobrem, com RPC, bundler e Privy falsos: conservação do total, precisão em seis decimais sem ponto flutuante, reserva e estorno, idempotência, liquidação única com observações concorrentes, expiração por assinatura e por observação, retomada após reabrir o SQLite, receipt revertido, `Transfer` adulterado (token, origem, destino ou valor), `sender`/EntryPoint divergentes na UserOperation, allowlist e sanitização do proxy `/api/rpc` e entrega de eventos SSE.
+Os testes unitários cobrem, com RPC, bundler e Privy falsos: conservação do total, precisão em seis decimais sem ponto flutuante, reserva e estorno, idempotência, liquidação única com observações concorrentes, expiração por assinatura e por observação, retomada após reabrir o SQLite, receipt revertido, `Transfer` adulterado, transação do bundle fora do EntryPoint ou por `handleAggregatedOps`, `UserOperationEvent` com emissor/hash/sender divergentes, `success=false` atribuído, allowlist e sanitização do proxy `/api/rpc` e entrega de eventos SSE.
 
 ## Verificações com a Sepolia
 

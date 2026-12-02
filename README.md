@@ -7,20 +7,29 @@ Projeto acadêmico Inteli Blockchain × MB: comunicação entre uma conta custod
 
 A aplicação não é uma plataforma oficial do Mercado Bitcoin e usa apenas ativos de teste.
 
-**➡️ Passo a passo completo para rodar na sua máquina: [docs/reproduzir-localmente.md](docs/reproduzir-localmente.md).**
+Para instalar e executar nos dois modos, siga [Reproduzir localmente](docs/reproduzir-localmente.md).
 
 ## Executar
 
 Requer **Node.js 24 ou superior** e npm. O banco usa o módulo SQLite nativo do Node.js; algumas versões podem emitir um aviso de API experimental.
 
+Na primeira execução em Linux/macOS, prepare o emissor local antes de criar transferências:
+
 ```sh
-npm install
+npm ci
+mkdir -p -m 700 "$HOME/.local/share/mb-wallet-bridge-demo"
+export MB_RESERVATION_SIGNING_KEY_PATH="$HOME/.local/share/mb-wallet-bridge-demo/issuer.private.pem"
+export MB_RESERVATION_VERIFY_KEY_PATH="$HOME/.local/share/mb-wallet-bridge-demo/issuer.public.pem"
+npm run reservation:key -- create --private "$MB_RESERVATION_SIGNING_KEY_PATH" --public "$MB_RESERVATION_VERIFY_KEY_PATH"
+npm run reservation:key -- bind --database data/bridge.sqlite --public "$MB_RESERVATION_VERIFY_KEY_PATH" --mode simulated
 npm run dev
 ```
 
+Guarde esse par: a chave pública é a referência do avaliador e a privada assina as capturas. `create` não substitui arquivos existentes. Nos próximos inícios, configure os mesmos dois caminhos e execute `npm run dev`. O [guia inclui os comandos PowerShell](docs/reproduzir-localmente.md#windows-com-zk-na-interface).
+
 Abra [http://127.0.0.1:3000](http://127.0.0.1:3000). Informe um e-mail de demonstração, solicite o código e entre com **123456**. O desafio expira em dez minutos e é consumido no login; para entrar novamente, solicite outro. Nenhum e-mail é enviado.
 
-O SQLite é criado automaticamente em `data/bridge.sqlite` no modo simulado e em `data/bridge-sepolia.sqlite` no modo Privy. Os dados persistem ao reiniciar a aplicação. A configuração é opcional; consulte [`.env.example`](.env.example) e, se necessário, copie para `.env.local` para alterar `MB_DATABASE_PATH`. Use um arquivo exclusivo por modo.
+O SQLite fica em `data/bridge.sqlite` no simulado e `data/bridge-sepolia.sqlite` no Privy. Use um arquivo por modo e faça o binding com o modo correspondente. Os caminhos das chaves podem ficar em `.env.local`, conforme [`.env.example`](.env.example); não copie a privada para o repositório. Sem um emissor válido, novas transferências retornam erro antes de reservar saldo. Login, leitura, replay e conciliação de operações existentes continuam disponíveis.
 
 ## Configuração da PoC Sepolia
 
@@ -62,6 +71,131 @@ O proxy JSON-RPC exige uma sessão autenticada. Use `POST /api/rpc` para consult
 8. Simule uma rede diferente da Sepolia e confira o bloqueio de uma nova transferência; depois restaure Sepolia.
 
 Redefinir a demonstração apaga suas operações, restaura os saldos e desativa a carteira; o login continua ativo. Reiniciar o servidor preserva os dados. A ativação da carteira e os identificadores desta base são fictícios. **Não envie ativos aos endereços mostrados.**
+
+## Comprovante privado da reserva
+
+Cada nova transferência captura os saldos antes e depois da reserva na mesma transação SQLite. O servidor assina os commitments dessa captura. O circuito ZK prova que havia saldo disponível e que o valor da operação passou exatamente para a reserva, preservando os outros compartimentos. Os saldos e os salts não saem do servidor.
+
+Prepare os parâmetros públicos uma vez, com internet e aproximadamente 1 GB de memória livre:
+
+```sh
+npm run zk:reservation:prepare
+npm run zk:reservation:setup
+```
+
+O preparo baixa parâmetros públicos e confere seus hashes. Geração e verificação usam um cache dedicado, validado antes de iniciar o backend WASM, e não fazem downloads. O circuito/VK têm pins próprios em [`experiments/private-reservation/manifest.json`](experiments/private-reservation/manifest.json); os pins do snapshot abaixo não são intercambiáveis.
+
+No detalhe da transferência, anote ou baixe primeiro a referência esperada e o fingerprint do emissor. Depois gere e baixe o certificado. Entregue ao avaliador a chave pública e a referência por um canal previamente confiado, separadas do certificado. Para verificar em outro processo ou máquina:
+
+```sh
+npm run zk:reservation:verify -- --certificate certificado.json --trusted-public-key issuer.public.pem --expected referencia.json
+```
+
+O avaliador precisa do código público, dependências e cache público preparados. Não precisa do SQLite, da sessão ou da chave privada. Saídas: 0 aceito; 1 arquivo lido mas inválido, operação divergente ou prova recusada; 2 arquivo/configuração indisponível ou falha operacional. A chave recebida junto do certificado não estabelece confiança.
+
+O comprovante atesta a reserva histórica, inclusive se a operação depois falhar. Não prova liquidação, lastro on-chain ou completude do histórico. Quem controla o emissor e sua chave pode atestar estados fictícios coerentes. Registros sem captura aparecem como indisponíveis, sem reconstrução retroativa. Se só a privada for perdida, mantenha a pública e o binding para verificar capturas existentes; restaure a privada original para novas reservas. `export-public` recupera o arquivo público a partir da privada preservada, sem gerar outra chave.
+
+Testes e reconstrução do circuito novo:
+
+```sh
+npm run zk:reservation:test
+npm run test:coverage:reservation
+npm run zk:reservation:rebuild  # Linux x64 com o mesmo Nargo pinado do snapshot
+```
+
+
+## Demonstração ZK de um snapshot
+
+O circuito prova que quatro saldos privados (disponível e reservado, na conta e na wallet) e dois restos de precisão somam **10.000 Mock USDC**, sem revelar cada parcela. Cada saldo é não negativo e limitado ao total; os restos ficam abaixo de um centavo. A prova também verifica um compromisso SHA-256 que inclui esses valores, um salt aleatório de 32 bytes, o identificador do snapshot e o ambiente.
+
+O verificador recebe a prova, o compromisso, o total e os identificadores públicos. A chave verificadora e o circuito têm hashes fixados em [`manifest.json`](experiments/private-ledger-snapshot/manifest.json). A referência pública precisa ser guardada pelo avaliador antes de receber a prova. Aceitar uma referência escolhida junto com a prova permitiria ao produtor trocar o snapshot inteiro.
+
+A geração e a verificação usam processos separados do servidor Next.js, sem Privy, RPC, credenciais ou transações de rede. Na interface, o snapshot vem da conta simulada aberta e o witness permanece no servidor. O demo de terminal cria seu próprio SQLite temporário e captura os saldos em uma transação somente leitura. O verificador recebe apenas a prova e a referência pública.
+
+### Preparar uma vez (Windows ou Linux)
+
+Requer Node.js 24+, cerca de 1 GB de memória livre e internet na primeira preparação. Execute na raiz do projeto:
+
+```sh
+npm ci
+npm run zk:setup
+```
+
+O setup confere os hashes das fontes e do artefato público em `release/circuit.json`, incluindo ABI e bytecode, e reproduz a chave verificadora fixada. O circuito já compilado permite preparar a demonstração sem instalar Nargo. No Windows, o Barretenberg usa o backend WASM; no Linux, usa o backend disponível no SDK. A regra provada e a chave são as mesmas.
+
+As dependências ficam no experimento, com lock próprio e scripts de instalação desativados; não entram no bundle da aplicação. Parâmetros públicos (CRS) podem ser baixados na primeira execução e ficam no perfil do usuário. Depois do cache preparado, o ensaio pode rodar sem rede. O par fixado é Noir `1.0.0-beta.20` e Barretenberg `5.0.0-nightly.20260324`, conforme o [exemplo oficial desta versão do Noir](https://github.com/noir-lang/noir/blob/v1.0.0-beta.20/examples/browser/package.json).
+
+#### Windows: PowerShell, sem WSL para a aplicação ou o ZK
+
+Na pasta do projeto, use Node.js x64 e npm instalados no próprio Windows:
+
+```powershell
+npm.cmd ci
+npm.cmd run zk:setup
+```
+
+Configure os caminhos do emissor e faça o binding do banco conforme o [passo a passo PowerShell](docs/reproduzir-localmente.md#windows-com-zk-na-interface) antes de iniciar a aplicação.
+
+Abra <http://127.0.0.1:3000> e entre na conta de demonstração. Para apresentar pelo terminal, use `npm.cmd run zk:demo`. `npm.cmd` funciona também quando o PowerShell bloqueia o arquivo `npm.ps1`, sem mudar a política de execução. Instale as dependências no Windows; não copie `node_modules` de uma máquina Linux.
+
+O app e o ZK não exigem Bash, Docker ou WSL. O script opcional de deploy do contrato com Foundry continua usando Bash/WSL. Exportações da CLI precisam de um destino que suporte hardlinks, como NTFS; arquivos privados herdam as ACLs da pasta no Windows. Guarde-os em uma pasta pessoal, fora de diretórios compartilhados.
+
+#### Reconstruir o circuito a partir das fontes (opcional, Linux x64)
+
+O release fixado do Noir não fornece Nargo para Windows. Para conferir a reconstrução completa no Linux x64, baixe o [release oficial](https://github.com/noir-lang/noir/releases/tag/v1.0.0-beta.20), valide o arquivo e instale o binário só no experimento:
+
+```sh
+(
+  set -eu
+  work=$(mktemp -d)
+  trap 'rm -rf "$work"' EXIT
+  curl -fL https://github.com/noir-lang/noir/releases/download/v1.0.0-beta.20/noir-x86_64-unknown-linux-gnu.tar.gz -o "$work/noir.tar.gz"
+  echo "8fa04d56093dadd8e995c6fb3f93ddf5799fb1dc38033d08d554d607c8432ae7  $work/noir.tar.gz" | sha256sum -c -
+  tar -xzf "$work/noir.tar.gz" -C "$work" nargo
+  mkdir -p experiments/private-ledger-snapshot/.tools
+  install -m 755 "$work/nargo" experiments/private-ledger-snapshot/.tools/nargo
+)
+npm run zk:rebuild
+```
+
+A reconstrução executa os oito testes Noir, compila as fontes e compara o resultado com o artefato portátil e a chave fixados. Nenhuma checagem do compilador é desativada. Os testes de reconstrução são opcionais quando esse compilador não está instalado; os testes portáteis continuam executando.
+
+### Apresentar na interface
+
+Depois do preparo, inicie `npm run dev` e entre na conta simulada. Na **Visão geral**, use o painel de prova privada:
+
+1. Clique em **Gerar prova**. A interface guarda primeiro o compromisso público e depois solicita a prova dos saldos capturados da sua conta.
+2. Clique em **Verificar prova** para executar o verificador real em outro processo.
+3. Use **Testar adulteração** para mudar um byte da prova e conferir sua rejeição pelo mesmo verificador.
+
+A prova representa o instante da captura. Gere outra após movimentar os saldos. O servidor limita a concorrência e a frequência dos pedidos; uma falha de ferramenta aparece como erro, nunca como adulteração detectada. A função fica disponível apenas no modo simulado.
+
+### Apresentar no terminal
+
+```sh
+npm run zk:demo
+npm run zk:test
+```
+
+O demo informa tempo, tamanho da prova e cinco resultados: prova válida aceita; identificador, compromisso, total ou prova adulterados recusados. Nos casos de identificador e compromisso, altera também os campos públicos da prova para exercitar a verificação criptográfica. Uma falha de ferramenta não conta como adulteração detectada.
+
+O diretório temporário informado contém `snapshot.private.json` (saldos e salt; permissão `0600` em POSIX e ACLs herdadas no Windows) e arquivos públicos `*.proof.json` e `*.expected.json`. Compartilhe somente a prova e a referência pública. Para verificar em outro terminal:
+
+```sh
+npm run zk:verify -- --proof /caminho/valid.proof.json --expected /caminho/expected.json
+```
+
+Saídas: `0` para prova válida, `1` para prova ou referência inválida e `2` para entrada indisponível, configuração incompleta ou erro operacional. Nenhum erro deve ser interpretado como prova válida.
+
+Para capturar outra conta de um ledger **simulado** existente, sem criar contas nem migrar o banco:
+
+```sh
+npm run zk:export -- --database /caminho/demo.sqlite --account-id UUID_DA_CONTA --out /caminho/novo-diretorio
+npm run zk:prove -- --snapshot /caminho/novo-diretorio/snapshot.private.json --out /caminho/nova-prova.json
+npm run zk:verify -- --proof /caminho/nova-prova.json --expected /caminho/novo-diretorio/expected.json
+```
+
+A prova certifica a abertura do compromisso e as regras do circuito. Não certifica a origem dos números, a identidade de quem exportou, a completude ou autenticidade do histórico, a atualidade do snapshot ou a solvência on-chain. Um operador com controle do banco pode inventar outro estado contabilmente consistente. Registros antigos não ganham autenticidade retroativa. O circuito e a toolchain são experimentais, sem auditoria criptográfica independente.
 
 ## Desenvolver e verificar
 

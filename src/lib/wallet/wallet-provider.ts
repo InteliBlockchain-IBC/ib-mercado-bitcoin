@@ -29,6 +29,7 @@ export interface PersistedOperation {
 
 /** Endereços on-chain esperados para uma operação, fixados no momento da reserva. */
 export interface TransferRoute {
+  token: string | null;
   from: string | null;
   to: string | null;
   amountUnits: bigint | null;
@@ -43,13 +44,14 @@ export type SubmitResult =
   | { status: "awaiting_user_signature" };
 
 /**
- * `txHash`, quando presente, é o hash da transação descoberto durante a observação
- * (ex.: bundle que incluiu a UserOperation); o ledger o persiste se ainda não houver.
+ * Um hash descoberto durante a observação só atravessa a fronteira após
+ * confirmação independente ou falha terminal atribuída. `pending` nunca
+ * carrega evidência ainda não verificada.
  */
 export type ObservationResult =
   | { status: "confirmed"; txHash?: string }
   | { status: "failed"; reason: string; txHash?: string }
-  | { status: "pending"; txHash?: string };
+  | { status: "pending" };
 
 /**
  * Fronteira entre o ledger e o transporte (simulado ou Sepolia).
@@ -76,7 +78,7 @@ export class SimulatedWalletProvider implements WalletProvider {
   }
 
   route(): TransferRoute {
-    return { from: null, to: null, amountUnits: null };
+    return { token: null, from: null, to: null, amountUnits: null };
   }
 
   submit(_operation: PersistedOperation, now: number): SubmitResult {

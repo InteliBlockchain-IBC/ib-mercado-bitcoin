@@ -1,0 +1,22 @@
+{
+  "schema": "mbwb.reservation.parameters.v1",
+  "sdk": "5.0.0-nightly.20260324",
+  "backend": "Wasm",
+  "files": [
+    {
+      "name": "bn254_g1.dat",
+      "bytes": 67108864,
+      "sha256": "5d0ff516149e0c6644ab16567b914c9d02bf41f872c1129af8436b41d4d82c62"
+    },
+    {
+      "name": "bn254_g2.dat",
+      "bytes": 128,
+      "sha256": "01797bfc4de5a96f0e516a9ea4537d18786dc30cb991aca4274c95822b69c32f"
+    },
+    {
+      "name": "grumpkin_g1.flat.dat",
+      "bytes": 4194304,
+      "sha256": "32162256630bd75f823e5829bc65b531a137dd0ab262191533b0588f9268fbfe"
+    }
+  ]
+}
