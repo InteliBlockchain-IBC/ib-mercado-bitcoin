@@ -92,7 +92,7 @@ Parâmetros opcionais (milissegundos):
 
 | Variável | Padrão | Efeito |
 | --- | --- | --- |
-| `POC_OBSERVATION_TIMEOUT_MS` | `900000` (15 min) | `submitted`/`unknown` sem confirmação após esse tempo desde o envio vira `failed` com estorno. |
+| `POC_OBSERVATION_TIMEOUT_MS` | `900000` (15 min) | Após o envio, `submitted`/`unknown` sem confirmação passa a ou permanece `unknown`, com a reserva mantida e a observação continuada; não há estorno por timeout. |
 | `POC_SIGNATURE_TIMEOUT_MS` | `600000` (10 min) | `awaiting_user_signature` sem `userOpHash` após esse tempo desde a criação vira `failed` com estorno ("Assinatura não recebida"). |
 | `POC_RECONCILE_INTERVAL_MS` | `5000` | Intervalo do worker de reconciliação em segundo plano. |
 
@@ -102,10 +102,10 @@ Parâmetros opcionais (milissegundos):
 | --- | --- | --- |
 | `processing` | Modo simulado (ou envio da tesouraria ainda em curso no servidor). | Mantida |
 | `awaiting_user_signature` | `wallet_to_mb` aguardando o browser assinar a UserOperation e informar o `userOpHash`. Expõe `signatureRequest`. | Mantida |
-| `submitted` | Hash registrado (tx da tesouraria ou `userOpHash`); aguardando verificação. | Mantida |
-| `unknown` | Falha temporária ao consultar RPC/bundler; nova tentativa automática. | Mantida |
-| `confirmed` | Receipt(s) e evento `Transfer` verificados no servidor. | Consumida, destino creditado |
-| `failed` | Revert, sender errado, evento divergente, expiração ou erro antes do envio. `failureReason` registra o motivo. | Devolvida à origem |
+| `submitted` | Hash registrado e transmissão aceita; aguardando verificação independente. | Mantida |
+| `unknown` | Evidência insuficiente ou falha ao consultar RPC/bundler; a reserva exige reconciliação. | Mantida |
+| `confirmed` | Receipt, vínculo ERC-4337 quando aplicável e evento `Transfer` verificados no servidor. | Consumida, destino creditado |
+| `failed` | Falha terminal comprovada: revert da transação direta, `UserOperationEvent success=false` atribuído a uma reserva durável vinculada pelo payload assinado, expiração antes do envio ou erro de preparação. `failureReason` registra o motivo. | Devolvida à origem |
 
 ### Endpoints
 
@@ -148,7 +148,7 @@ Permite ao browser usar `http("/api/rpc")` como transporte do viem (public clien
 {
   status: "awaiting_user_signature" | "submitted" | "unknown" | "confirmed" | "failed",
   userOpHash: string | null,      // wallet_to_mb: hash da UserOperation (0x… minúsculo)
-  txHash: string | null,          // mb_to_wallet: tx da tesouraria; wallet_to_mb: tx do bundle, após o receipt do bundler
+  txHash: string | null,          // mb_to_wallet: tx da tesouraria; wallet_to_mb: bundle após confirmação independente
   hash: string | null,            // igual a txHash (compatibilidade)
   explorerUrl: string | null,     // https://sepolia.etherscan.io/tx/<txHash>, quando txHash é conhecido
   fromAddress: string | null,     // tesouraria (mb_to_wallet) ou smart account (wallet_to_mb)
@@ -189,10 +189,11 @@ A assinatura precisa chegar ao servidor antes de `POC_SIGNATURE_TIMEOUT_MS`. A s
 
 ### Observação, expiração e retomada
 
-- O servidor calcula o hash e persiste a operação assinada antes de transmitir. Uma resposta ambígua mantém a reserva e permite retentar a mesma operação.
+- O servidor calcula o hash e persiste a UserOperation assinada pelo browser antes de transmitir. Rejeições/erros permitem no máximo três broadcasts desse payload `wallet_to_mb`; ao atingir o limite, o payload é removido, o estado fica `unknown` e a observação entra em cadência reduzida, sem estorno automático.
 - `mb_to_wallet`: `verifyTransfer` com `chainId` 11155111, contrato Mock USDC, origem (tesouraria), destino (smart account) e unidades persistidos na reserva.
-- `wallet_to_mb`: `eth_getUserOperationReceipt(userOpHash)` no bundler. Ausente ⇒ continua `submitted`. `sender` diferente da smart account ou EntryPoint diferente do v0.6 ⇒ `failed`. `success: false` ⇒ `failed` ("UserOperation revertida no EntryPoint."). O `Transfer` esperado precisa constar nos logs da própria UserOperation; em seguida `verifyTransfer` independente (Alchemy) sobre a transação do bundle, cujo hash é persistido em `txHash`.
-- Resultado `pending` mantém `submitted` (nova consulta após ~3 s). Erro de RPC/bundler marca `unknown` e mantém a reserva.
+- `wallet_to_mb`: o bundler descobre o hash do bundle. O servidor decodifica e recodifica o calldata canônico de `handleOps` no EntryPoint v0.6 e exige uma operação cujo hash v0.6 calculado e `sender` correspondam ao vínculo esperado, além de um único `BeforeExecution` e do `UserOperationEvent` para esse vínculo. `success: true` exige exatamente um `Transfer` reservado no segmento para confirmar; `success: false` exato só estorna uma vez quando há reserva durável vinculada pelo fluxo de payload assinado. Linhas legadas vinculadas apenas por hash ficam `unknown`, com a reserva retida para conciliação manual, mesmo diante de uma falha AA autêntica; um `Transfer` positivo exato ainda pode liquidá-las. `handleAggregatedOps` permanece indeterminado.
+- Para ambos os sentidos, receipt e transação precisam identificar o hash solicitado e o mesmo bloco minerado; cada log deve pertencer a essa transação/bloco, ter `removed: false` e índices únicos estritamente crescentes. Status desconhecido, metadados incoerentes e eventos relevantes não canônicos mantêm a observação pendente. Um RPC malicioso que forneça evidência inteiramente coerente continua sendo um limite arquitetural de confiança.
+- Evento ausente/divergente, hash de bundle revertido sem o evento alvo ou erro de RPC/bundler mantém `submitted` ou `unknown` e a reserva; não persiste o hash do bundle como evidência.
 - A liquidação é um único `UPDATE` protegido pelo status atual; o saldo só se move quando esse `UPDATE` altera exatamente uma linha. Observações simultâneas da mesma operação no mesmo processo são evitadas.
 - `user_op_hash` é único (índice parcial); `tx_hash` é único apenas para envios diretos da tesouraria, pois um bundle pode carregar várias UserOperations.
 - Sem recibo após `POC_OBSERVATION_TIMEOUT_MS`, o status fica `unknown` e o worker continua observando. Uma assinatura que não chega dentro de `POC_SIGNATURE_TIMEOUT_MS` estorna a reserva antes de qualquer envio.

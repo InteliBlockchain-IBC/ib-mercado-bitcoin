@@ -38,6 +38,26 @@ function transferLog(from: Hex, to: Hex, value: bigint, address: Hex = TOKEN) {
   };
 }
 
+const USER_OPERATION_EVENT_ABI = parseAbi([
+  "event UserOperationEvent(bytes32 indexed userOpHash, address indexed sender, address indexed paymaster, uint256 nonce, bool success, uint256 actualGasCost, uint256 actualGasUsed)",
+]);
+
+/** Log v0.6 emitido pelo EntryPoint depois da execução de cada UserOperation do bundle. */
+function userOperationEventLog(userOpHash: Hex, sender: Hex = USER): UserOperationReceiptLike["logs"][number] {
+  return {
+    address: ENTRY_POINT_V06,
+    topics: encodeEventTopics({
+      abi: USER_OPERATION_EVENT_ABI,
+      eventName: "UserOperationEvent",
+      args: { userOpHash, sender, paymaster: getAddress(`0x${"0".repeat(40)}`) },
+    }) as Hex[],
+    data: encodeAbiParameters(
+      [{ type: "uint256" }, { type: "bool" }, { type: "uint256" }, { type: "uint256" }],
+      [0n, true, 0n, 0n],
+    ),
+  };
+}
+
 /** Rede falsa: tesouraria devolve hashes sequenciais; verificador e bundler respondem por hash. */
 function fakeChain() {
   let counter = 0;
@@ -73,7 +93,7 @@ function fakeChain() {
       sender: USER,
       entryPoint: ENTRY_POINT_V06,
       success: true,
-      logs: [transferLog(USER, TREASURY, units)],
+      logs: [transferLog(USER, TREASURY, units), userOperationEventLog(userOpHash)],
       receipt: { transactionHash: txHash, blockNumber: 10n },
       ...rest,
     });
@@ -217,8 +237,8 @@ test("wallet_to_mb: awaiting_user_signature -> userOpHash -> receipt do bundler 
   state = await ledger.advance(accountId, 10_000);
   current = state.transactions[0];
   assert.equal(current.status, "submitted", "verificação RPC ainda pendente");
-  assert.equal(current.txHash, BUNDLE_TX, "hash do bundle é persistido");
-  assert.equal(current.explorerUrl, `https://sepolia.etherscan.io/tx/${BUNDLE_TX}`);
+  assert.equal(current.txHash, null, "hash do bundle não é persistido antes do vínculo on-chain");
+  assert.equal(current.explorerUrl, null);
 
   chain.confirm(BUNDLE_TX);
   state = await ledger.advance(accountId, 14_000);
@@ -229,10 +249,18 @@ test("wallet_to_mb: awaiting_user_signature -> userOpHash -> receipt do bundler 
   assert.equal(state.balances.walletReserved, "0.00");
   assert.equal(state.balances.custodialAvailable, "9940.00");
   assert.equal(state.reconciliation.balanced, true);
-  assert.deepEqual(chain.verify.mock.calls.at(-1)![1], { txHash: BUNDLE_TX, token: TOKEN, from: USER, to: TREASURY, units: 40_000_000n, chainId: 11155111 });
+  assert.deepEqual(chain.verify.mock.calls.at(-1)![1], {
+    txHash: BUNDLE_TX,
+    token: TOKEN,
+    from: USER,
+    to: TREASURY,
+    units: 40_000_000n,
+    chainId: 11155111,
+    userOperation: { hash: USER_OP, sender: USER, entryPoint: ENTRY_POINT_V06 },
+  });
 });
 
-test("wallet_to_mb: evidência AA negativa ou divergente mantém a reserva sem estorno", async () => {
+test("wallet_to_mb: metadados do bundler não substituem a verificação RPC independente", async () => {
   const { ledger, accountId, chain } = fixture();
   await seedWallet(ledger, accountId, chain);
   const reverted = (await ledger.transfer(accountId, { direction: "wallet_to_mb", amount: "1" }, "uo-revert-0001", 4_000)).transactions[0];
@@ -245,10 +273,15 @@ test("wallet_to_mb: evidência AA negativa ou divergente mantém a reserva sem e
   ledger.submitUserOperation(accountId, wrongEntryPoint.id, hash(0xa4), 4_100);
   chain.includeUserOp(hash(0xa1), 1_000_000n, { success: false, txHash: hash(0xb1) });
   chain.includeUserOp(hash(0xa2), 2_000_000n, { sender: OTHER_USER, txHash: hash(0xb2) });
-  // O bundle contém o Transfer (de outra UserOperation do mesmo sender), mas esta UserOperation não o emitiu.
-  chain.includeUserOp(hash(0xa3), 3_000_000n, { logs: [], txHash: hash(0xb3) });
+  chain.includeUserOp(hash(0xa3), 3_000_000n, { logs: [userOperationEventLog(hash(0xa3))], txHash: hash(0xb3) });
   chain.includeUserOp(hash(0xa4), 4_000_000n, { entryPoint: getAddress(`0x${"5".repeat(40)}`), txHash: hash(0xb4) });
-  for (const txHash of [hash(0xb1), hash(0xb2), hash(0xb3), hash(0xb4)]) chain.confirm(txHash);
+  for (const txHash of [hash(0xb1), hash(0xb2), hash(0xb3), hash(0xb4)]) {
+    chain.set(txHash, {
+      status: "failed",
+      reason: "Transação revertida sem atribuição à UserOperation.",
+      failureEvidence: "transaction",
+    });
+  }
 
   const state = await ledger.advance(accountId, 5_000);
   const byId = new Map(state.transactions.map((tx) => [tx.id, tx]));
@@ -256,14 +289,13 @@ test("wallet_to_mb: evidência AA negativa ou divergente mantém a reserva sem e
     const current = byId.get(tx.id)!;
     assert.equal(current.status, "unknown");
     assert.equal(current.settledAt, null);
-    assert.equal(current.txHash, null, "hash não atribuído não é persistido como evidência aceita");
+    assert.equal(current.txHash, null, "hash do bundler não é persistido sem confirmação RPC");
+    assert.match(current.failureReason!, /atribuída.*conciliação/i);
   }
-  assert.match(byId.get(reverted.id)!.failureReason!, /não confirmada/);
-  assert.match(byId.get(stranger.id)!.failureReason!, /sender ausente ou diferente/);
-  assert.match(byId.get(unscoped.id)!.failureReason!, /não comprovam o Transfer/);
-  assert.match(byId.get(wrongEntryPoint.id)!.failureReason!, /EntryPoint inesperado/);
   const verifiedHashes = chain.verify.mock.calls.map((call) => call[1].txHash);
-  for (const txHash of [hash(0xb1), hash(0xb2), hash(0xb3), hash(0xb4)]) assert.ok(!verifiedHashes.includes(txHash), "sem verificação RPC após rejeição");
+  for (const txHash of [hash(0xb1), hash(0xb2), hash(0xb3), hash(0xb4)]) {
+    assert.ok(verifiedHashes.includes(txHash), "a decisão deve chegar ao verificador RPC independente");
+  }
   assert.equal(state.balances.walletAvailable, "90.00");
   assert.equal(state.balances.walletReserved, "10.00");
   assert.equal(state.reconciliation.balanced, true);
@@ -337,9 +369,17 @@ test("revert direto estorna; evidência negativa AA sem atribuição conserva a 
   const out = (await ledger.transfer(accountId, { direction: "mb_to_wallet", amount: "5" }, "fail-out-0001", 4_000)).transactions[0];
   const back = (await ledger.transfer(accountId, { direction: "wallet_to_mb", amount: "7" }, "fail-back-0001", 4_000)).transactions[0];
   ledger.submitUserOperation(accountId, back.id, USER_OP, 4_500);
-  chain.set(out.txHash!, { status: "failed", reason: "Transação revertida na rede." });
+  chain.set(out.txHash!, {
+    status: "failed",
+    reason: "Transação revertida na rede.",
+    failureEvidence: "transaction",
+  });
   chain.includeUserOp(USER_OP, 7_000_000n);
-  chain.set(BUNDLE_TX, { status: "failed", reason: "Transação revertida na rede." });
+  chain.set(BUNDLE_TX, {
+    status: "failed",
+    reason: "Transação revertida na rede.",
+    failureEvidence: "transaction",
+  });
   const state = await ledger.advance(accountId, 5_000);
   const byId = new Map(state.transactions.map((tx) => [tx.id, tx]));
   assert.equal(byId.get(out.id)!.status, "failed");
@@ -530,6 +570,163 @@ test("UserOperation assinada é registrada antes do broadcast e observada sem re
   await ledger.reconcileAll(4_000 + 2 * MINUTE);
   assert.equal(ledger.state(accountId).transactions[0].status, "confirmed");
   assert.equal(ledger.state(accountId).balances.walletAvailable, "94.00");
+});
+
+test("AUD-002: broadcast recusado limita retransmissões e mantém a reserva em unknown", async () => {
+  const { ledger, accountId, chain } = fixture({ signatureTimeoutMs: MINUTE, observationTimeoutMs: MINUTE });
+  await seedWallet(ledger, accountId, chain);
+  const back = (await ledger.transfer(accountId, { direction: "wallet_to_mb", amount: "6" }, "broadcast-limit-0001", 4_000)).transactions[0];
+  const abi = parseAbi(["function execute(address target, uint256 value, bytes data)"]);
+  const signed = parseSignedUserOperation({
+    sender: USER, nonce: "0x0", initCode: "0x", signature: "0xaabb", paymasterAndData: "0x",
+    callGasLimit: "0x1", verificationGasLimit: "0x1", preVerificationGas: "0x1", maxFeePerGas: "0x1", maxPriorityFeePerGas: "0x1",
+    callData: encodeFunctionData({ abi, functionName: "execute", args: [TOKEN, 0n, encodeTransferCall(TREASURY, 6_000_000n)] }),
+  }, back.signatureRequest);
+  ledger.submitUserOperation(accountId, back.id, signed.hash, 4_100, signed.payload);
+  chain.broadcast.mockRejectedValue(new Error("RPC sem resposta"));
+
+  for (const now of [4_101, 7_101, 10_101, 13_101]) await ledger.reconcileAll(now);
+
+  assert.equal(chain.broadcast.mock.calls.length, 3, "a UserOperation aceita não é retransmitida indefinidamente");
+  const persisted = ledger.db.prepare("SELECT broadcast_attempts, signed_payload FROM transfers WHERE id = ?").get(back.id) as {
+    broadcast_attempts: number;
+    signed_payload: string | null;
+  };
+  assert.equal(Number(persisted.broadcast_attempts), 3);
+  assert.equal(persisted.signed_payload, null, "o payload rejeitado deixa de ser elegível para broadcast");
+  const state = ledger.state(accountId);
+  const current = state.transactions.find((tx) => tx.id === back.id)!;
+  assert.equal(current.status, "unknown");
+  assert.equal(current.settledAt, null);
+  assert.equal(new Date(current.settlesAt).getTime(), 10_101 + MINUTE, "após o cap a observação entra em slow lane");
+  assert.equal(state.balances.walletReserved, "6.00");
+  assert.equal(state.balances.walletAvailable, "94.00");
+  assert.equal(state.balances.custodialAvailable, "9900.00");
+  assert.equal(state.reconciliation.balanced, true);
+});
+
+test("AUD-002: broadcast final bem-sucedido limpa o erro e reinicia o contador", async () => {
+  const { ledger, accountId, chain } = fixture({ signatureTimeoutMs: MINUTE });
+  await seedWallet(ledger, accountId, chain);
+  const back = (await ledger.transfer(accountId, { direction: "wallet_to_mb", amount: "6" }, "broadcast-success-0001", 4_000)).transactions[0];
+  const abi = parseAbi(["function execute(address target, uint256 value, bytes data)"]);
+  const signed = parseSignedUserOperation({
+    sender: USER, nonce: "0x0", initCode: "0x", signature: "0xaabb", paymasterAndData: "0x",
+    callGasLimit: "0x1", verificationGasLimit: "0x1", preVerificationGas: "0x1", maxFeePerGas: "0x1", maxPriorityFeePerGas: "0x1",
+    callData: encodeFunctionData({ abi, functionName: "execute", args: [TOKEN, 0n, encodeTransferCall(TREASURY, 6_000_000n)] }),
+  }, back.signatureRequest);
+  ledger.submitUserOperation(accountId, back.id, signed.hash, 4_100, signed.payload);
+  chain.broadcast
+    .mockRejectedValueOnce(new Error("primeira recusa"))
+    .mockRejectedValueOnce(new Error("segunda recusa"))
+    .mockResolvedValueOnce(undefined);
+
+  for (const now of [4_101, 7_101, 10_101, 13_101]) await ledger.reconcileAll(now);
+
+  assert.equal(chain.broadcast.mock.calls.length, 3);
+  const current = ledger.state(accountId).transactions.find((tx) => tx.id === back.id)!;
+  assert.equal(current.status, "submitted");
+  assert.equal(current.failureReason, null);
+  const persisted = ledger.db.prepare("SELECT broadcast_attempts, signed_payload FROM transfers WHERE id = ?").get(back.id) as {
+    broadcast_attempts: number;
+    signed_payload: string | null;
+  };
+  assert.equal(Number(persisted.broadcast_attempts), 0);
+  assert.equal(persisted.signed_payload, null);
+});
+
+test("AUD-001: migração remove txHash não verificado de devolução aberta", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "mb-bridge-aa-hash-migration-"));
+  const path = join(dir, "ledger.sqlite");
+  try {
+    const first = fixture({ path });
+    await seedWallet(first.ledger, first.accountId, first.chain);
+    const back = (await first.ledger.transfer(
+      first.accountId,
+      { direction: "wallet_to_mb", amount: "2" },
+      "legacy-aa-hash-0001",
+      4_000,
+    )).transactions[0];
+    const operationHash = hash(0xc1);
+    const unverifiedHash = hash(0xc2);
+    const verifiedHash = hash(0xc3);
+    first.ledger.submitUserOperation(first.accountId, back.id, operationHash, 4_100);
+    first.ledger.db.prepare("UPDATE transfers SET tx_hash = ? WHERE id = ?").run(unverifiedHash, back.id);
+    first.ledger.close();
+
+    const next = fakeChain();
+    const reopened = syntheticLedger(path, next.provider(), { privyAppId: "app-public-id" });
+    try {
+      const migrated = reopened.state(first.accountId).transactions.find(({ id }) => id === back.id)!;
+      assert.equal(migrated.txHash, null, "hash indicado antes da confirmação independente deve ser descartado");
+
+      next.includeUserOp(operationHash, 2_000_000n, { txHash: verifiedHash });
+      next.confirm(verifiedHash);
+      const state = await reopened.advance(first.accountId, 10_000);
+      const confirmed = state.transactions.find(({ id }) => id === back.id)!;
+      assert.equal(confirmed.status, "confirmed");
+      assert.equal(confirmed.txHash, verifiedHash);
+      assert.equal(state.balances.walletReserved, "0.00");
+      assert.equal(state.reconciliation.balanced, true);
+    } finally {
+      reopened.close();
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("AUD-002: contador de broadcasts sobrevive ao reinício e permite só a tentativa restante", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "mb-bridge-aa-retry-restart-"));
+  const path = join(dir, "ledger.sqlite");
+  try {
+    const first = fixture({ path, signatureTimeoutMs: MINUTE, observationTimeoutMs: MINUTE });
+    await seedWallet(first.ledger, first.accountId, first.chain);
+    const back = (await first.ledger.transfer(
+      first.accountId,
+      { direction: "wallet_to_mb", amount: "6" },
+      "broadcast-restart-0001",
+      4_000,
+    )).transactions[0];
+    const abi = parseAbi(["function execute(address target, uint256 value, bytes data)"]);
+    const signed = parseSignedUserOperation({
+      sender: USER, nonce: "0x0", initCode: "0x", signature: "0xaabb", paymasterAndData: "0x",
+      callGasLimit: "0x1", verificationGasLimit: "0x1", preVerificationGas: "0x1", maxFeePerGas: "0x1", maxPriorityFeePerGas: "0x1",
+      callData: encodeFunctionData({ abi, functionName: "execute", args: [TOKEN, 0n, encodeTransferCall(TREASURY, 6_000_000n)] }),
+    }, back.signatureRequest);
+    first.ledger.submitUserOperation(first.accountId, back.id, signed.hash, 4_100, signed.payload);
+    first.ledger.db.prepare(
+      "UPDATE transfers SET broadcast_attempts = 2, status = 'unknown', settles_at = ? WHERE id = ?",
+    ).run(4_101, back.id);
+    first.ledger.close();
+
+    const next = fakeChain();
+    next.broadcast.mockRejectedValue(new Error("terceira recusa"));
+    const reopened = syntheticLedger(path, next.provider(), {
+      privyAppId: "app-public-id",
+      observationTimeoutMs: MINUTE,
+      signatureTimeoutMs: MINUTE,
+    });
+    try {
+      await reopened.reconcileAll(4_101);
+      await reopened.reconcileAll(4_101 + MINUTE);
+      assert.equal(next.broadcast.mock.calls.length, 1);
+      const persisted = reopened.db.prepare(
+        "SELECT broadcast_attempts, signed_payload, settles_at FROM transfers WHERE id = ?",
+      ).get(back.id) as { broadcast_attempts: number; signed_payload: string | null; settles_at: number };
+      assert.equal(Number(persisted.broadcast_attempts), 3);
+      assert.equal(persisted.signed_payload, null);
+      assert.equal(Number(persisted.settles_at), 4_101 + 2 * MINUTE);
+      const state = reopened.state(first.accountId);
+      assert.equal(state.transactions.find(({ id }) => id === back.id)!.status, "unknown");
+      assert.equal(state.balances.walletReserved, "6.00");
+      assert.equal(state.reconciliation.balanced, true);
+    } finally {
+      reopened.close();
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test("operação interrompida antes de persistir o hash expira com estorno auditável", async () => {

@@ -8,7 +8,7 @@ import { DatabaseSync } from "node:sqlite";
 import type { Transaction } from "../../src/lib/domain/contracts.ts";
 import { Ledger } from "../../src/lib/domain/ledger.ts";
 import { SEPOLIA_CHAIN_ID, SimulatedWalletProvider, simulatedWalletProvider } from "../../src/lib/wallet/wallet-provider.ts";
-import type { PersistedOperation, WalletProvider } from "../../src/lib/wallet/wallet-provider.ts";
+import type { ObservationResult, PersistedOperation, WalletProvider } from "../../src/lib/wallet/wallet-provider.ts";
 
 const USER_OP_HASH = `0x${"ab".repeat(32)}`;
 afterEach(() => {
@@ -126,6 +126,9 @@ test("tabela transfers possui as colunas da PoC e índice único parcial de tx_h
     assert.ok(column, `coluna ${name} ausente`);
     assert.equal(column.notnull, 0);
   }
+  const broadcastAttempts = columns.find((c) => c.name === "broadcast_attempts");
+  assert.ok(broadcastAttempts, "coluna broadcast_attempts ausente");
+  assert.equal(broadcastAttempts.notnull, 1);
   const indexes = ledger.db.prepare("SELECT name, sql FROM sqlite_master WHERE type = 'index' AND tbl_name = 'transfers'").all() as Array<{ name: string; sql: string | null }>;
   assert.ok(indexes.some((index) => index.name === "transfers_user_op_hash_unique" && /UNIQUE[\s\S]*user_op_hash IS NOT NULL/i.test(index.sql ?? "")));
   // tx_hash é único só para envios diretos: um bundle pode conter várias UserOperations.
@@ -165,6 +168,8 @@ for (const legacyStatusCheck of ["", "CHECK(status IN ('processing', 'unknown', 
         assert.equal(tx.id, "legacy-tx");
         assert.equal(tx.userOpHash, null);
         assert.equal(tx.txHash, null);
+        const migrated = ledger.db.prepare("SELECT broadcast_attempts FROM transfers WHERE id = 'legacy-tx'").get() as { broadcast_attempts: number };
+        assert.equal(Number(migrated.broadcast_attempts), 0);
         // Novo CHECK aceita os estados da PoC.
         ledger.db.prepare("UPDATE transfers SET status = 'awaiting_user_signature' WHERE id = 'legacy-tx'").run();
         ledger.db.prepare("UPDATE transfers SET status = 'processing' WHERE id = 'legacy-tx'").run();
@@ -187,6 +192,61 @@ for (const legacyStatusCheck of ["", "CHECK(status IN ('processing', 'unknown', 
     }
   });
 }
+
+test("migração corrige broadcast_attempts nullable sem perder o payload persistido", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "mb-bridge-attempts-migration-"));
+  const path = join(dir, "ledger.sqlite");
+  try {
+    const initial = syntheticLedger(path);
+    initial.requestCode("attempts-migration@example.test", 1_000);
+    const { token } = initial.login("attempts-migration@example.test", "123456", 1_000);
+    const accountId = initial.accountForSession(token, 1_000)!;
+    await initial.activateWallet(accountId);
+    const transfer = await initial.transfer(accountId, { direction: "mb_to_wallet", amount: "1" }, "attempts-migration-0001", 2_000);
+    const transferId = transfer.transactions[0].id;
+    initial.close();
+
+    const malformed = new DatabaseSync(path);
+    const schemaRow = malformed.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='transfers'").get();
+    assert.ok(schemaRow && typeof schemaRow.sql === "string");
+    const schema = schemaRow.sql;
+    const nullableSchema = schema.replace(
+      "broadcast_attempts INTEGER NOT NULL DEFAULT 0 CHECK(broadcast_attempts >= 0)",
+      "broadcast_attempts INTEGER",
+    );
+    assert.notEqual(nullableSchema, schema, "fixture precisa remover as garantias da coluna");
+    const columns = (malformed.prepare("PRAGMA table_info(transfers)").all() as Array<{ name: string }>)
+      .map(({ name }) => `"${name}"`).join(", ");
+    malformed.exec(`
+      PRAGMA foreign_keys = OFF;
+      DROP TABLE reservation_evidence;
+      DROP TABLE reservation_issuer;
+      ALTER TABLE transfers RENAME TO transfers_source;
+      ${nullableSchema};
+      INSERT INTO transfers(${columns}) SELECT ${columns} FROM transfers_source;
+      DROP TABLE transfers_source;
+    `);
+    malformed.prepare("UPDATE transfers SET signed_payload = ?, broadcast_attempts = NULL WHERE id = ?")
+      .run("synthetic-signed-payload", transferId);
+    malformed.close();
+
+    const migrated = syntheticLedger(path);
+    try {
+      const column = transfersColumns(migrated.db).find(({ name }) => name === "broadcast_attempts");
+      assert.equal(column?.notnull, 1);
+      const row = migrated.db.prepare("SELECT broadcast_attempts, signed_payload FROM transfers WHERE id = ?").get(transferId) as {
+        broadcast_attempts: number;
+        signed_payload: string | null;
+      };
+      assert.equal(Number(row.broadcast_attempts), 0);
+      assert.equal(row.signed_payload, "synthetic-signed-payload");
+    } finally {
+      migrated.close();
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
 
 test("Transaction no modo simulado expõe campos on-chain nulos", async () => {
   const { ledger, accountId } = await fixture();
@@ -246,4 +306,56 @@ test("observe recebe a operação persistida (id, direção, valor, outcome)", a
   assert.equal(tx.status, "failed");
   assert.equal(tx.failureReason, "falha fake");
   assert.equal(ledger.state(accountId).balances.custodialAvailable, "10000.00");
+});
+
+test("Ledger nunca persiste txHash descoberto por uma observação ainda pendente", async () => {
+  const smartAccount = `0x${"1".repeat(40)}`;
+  const owner = `0x${"2".repeat(40)}`;
+  const token = `0x${"3".repeat(40)}`;
+  const treasury = `0x${"4".repeat(40)}`;
+  const directHash = `0x${"5".repeat(64)}`;
+  const userOpHash = `0x${"6".repeat(64)}`;
+  const unverifiedBundleHash = `0x${"7".repeat(64)}`;
+  const provider: WalletProvider = {
+    mode: "privy",
+    activate: () => smartAccount,
+    route(direction, walletAddress, amountCents) {
+      return direction === "mb_to_wallet"
+        ? { token, from: treasury, to: walletAddress, amountUnits: amountCents * 10_000n }
+        : { token, from: walletAddress, to: treasury, amountUnits: amountCents * 10_000n };
+    },
+    submit(operation) {
+      return operation.direction === "mb_to_wallet"
+        ? { status: "submitted", txHash: directHash }
+        : { status: "awaiting_user_signature" };
+    },
+    observe(operation) {
+      if (operation.direction === "mb_to_wallet") return { status: "confirmed" };
+      // Simula um adaptador futuro/defeituoso que viola o tipo em runtime.
+      return {
+        status: "pending",
+        txHash: unverifiedBundleHash,
+      } as unknown as ObservationResult;
+    },
+    signatureRequest: () => null,
+  };
+  const { ledger, accountId } = await fixture(provider);
+  ledger.linkWallet(accountId, smartAccount, owner);
+
+  await ledger.transfer(accountId, { direction: "mb_to_wallet", amount: "10" }, "seed-pending-hash-0001", 2_000);
+  await ledger.advance(accountId, 10_000);
+  const pending = (await ledger.transfer(
+    accountId,
+    { direction: "wallet_to_mb", amount: "1" },
+    "pending-hash-0001",
+    11_000,
+  )).transactions[0];
+  ledger.submitUserOperation(accountId, pending.id, userOpHash, 12_000);
+
+  const state = await ledger.advance(accountId, 13_000);
+  const current = state.transactions.find(({ id }) => id === pending.id)!;
+  assert.equal(current.status, "submitted");
+  assert.equal(current.txHash, null, "hash de bundle sem confirmação independente não vira evidência persistida");
+  assert.equal(state.balances.walletReserved, "1.00");
+  assert.equal(state.reconciliation.balanced, true);
 });

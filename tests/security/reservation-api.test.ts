@@ -1,6 +1,6 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { syntheticLedger } from "../helpers/synthetic-ledger.ts";
-import { publicReservation, reservationPublicInputs } from "../../src/lib/domain/reservation-certificate.ts";
+import { publicReservation, reservationPublicInputs, serializeReservationCertificate } from "../../src/lib/domain/reservation-certificate.ts";
 import manifest from "../../experiments/private-reservation/manifest.json";
 import { ReservationProofService } from "../../src/lib/server/reservation-proof.ts";
 import type { ReservationProofRunner } from "../../src/lib/server/proof-worker.ts";
@@ -78,6 +78,41 @@ describe("reservation certificate API", () => {
     expect([401, 404, 409]).toContain(response.status);
     const row = f.ledger.db.prepare("SELECT certificate FROM reservation_evidence WHERE transfer_id=?").get(f.id);
     expect(String(row?.certificate ?? "")).not.toMatch(/mbwb.reservation.certificate/);
+  });
+  it("AUD-003: cached certificate with different commitments is rejected and never served", async () => {
+    const f = await setup();
+    const evidence = f.ledger.reservations.read(f.account, f.id)!;
+    // Mesmo context/expected, mas outra distribuição válida dos buckets: commitments diferentes.
+    const alternate = f.ledger.reservations.capture(
+      evidence.capture.context,
+      { buckets: ["999000", "1000", "0", "0"], remainders: ["0", "0"] },
+      { buckets: ["998875", "1125", "0", "0"], remainders: ["0", "0"] },
+    );
+    expect(alternate.beforeCommitment).not.toBe(evidence.capture.beforeCommitment);
+    expect(alternate.afterCommitment).not.toBe(evidence.capture.afterCommitment);
+    const certificate = {
+      schema: "mbwb.reservation.certificate.v1" as const,
+      protocol: "ultrahonk-evm-zk" as const,
+      ...publicReservation(alternate),
+      proof: {
+        circuitDigest: manifest.circuitDigest,
+        verificationKeyDigest: manifest.verificationKeyDigest,
+        publicInputs: reservationPublicInputs(alternate),
+        proof: Buffer.alloc(manifest.proofBytes).toString("base64"),
+      },
+    };
+    const bytes = serializeReservationCertificate(certificate);
+    f.ledger.db.prepare("UPDATE reservation_evidence SET certificate=? WHERE transfer_id=?").run(bytes, f.id);
+
+    const verify = vi.fn(async () => ({ valid: true }));
+    const service = new ReservationProofService(verify);
+    const response = await service.handle(request(f.id, f.token), f.ledger);
+    expect(verify).not.toHaveBeenCalled();
+    expect(response.status).toBe(409);
+    const body = await response.text();
+    expect(body).not.toMatch(/mbwb\.reservation\.certificate/);
+    expect(body).not.toContain(alternate.beforeCommitment);
+    expect(body).not.toContain(alternate.afterCommitment);
   });
   it("keeps absent evidence neutral and permits later financial status progression", async () => {
     const f = await setup(); const service = new ReservationProofService(runner);

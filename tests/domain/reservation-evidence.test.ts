@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Ledger, ledgerOptionsFromEnv } from "../../src/lib/domain/ledger.ts";
 import { bindReservationIssuer } from "../../src/lib/domain/reservation-store.ts";
-import { publicReservation, verifyReservationAttestation } from "../../src/lib/domain/reservation-certificate.ts";
+import { createReservationCapture, publicReservation, verifyReservationAttestation } from "../../src/lib/domain/reservation-certificate.ts";
 import { reservationKeys } from "../../src/lib/server/reservation-key.ts";
 import { simulatedWalletProvider, type WalletProvider } from "../../src/lib/wallet/wallet-provider.ts";
 import { PrivyWalletProvider, createPrivyWalletProvider } from "../../src/lib/wallet/privy-wallet-provider.ts";
@@ -157,6 +157,24 @@ it("commits only matching attestation and rejects cache/projection/session races
   const certificate = JSON.stringify({...publicReservation(previous.capture),proof:{}})+"\n";
   expect(()=>ledger.reservations.commitVerified(accountId,id,previous,certificate,()=>{throw new Error("session expired");})).toThrow("session expired");
   expect(ledger.reservations.read(accountId,id)!.certificate).toBeNull();
+  const witness = previous.capture.witness;
+  const alternate = createReservationCapture(
+    previous.capture.context,
+    { buckets: witness.beforeBuckets, remainders: witness.beforeRemainders },
+    { buckets: witness.afterBuckets, remainders: witness.afterRemainders },
+    syntheticReservationKeys.sign!,
+  );
+  const alternateCertificate = JSON.stringify({ ...publicReservation(alternate), proof: {} }) + "\n";
+  const authorizeAlternate = vi.fn();
+  expect(() => ledger.reservations.commitVerified(
+    accountId,
+    id,
+    previous,
+    alternateCertificate,
+    authorizeAlternate,
+  )).toThrowError(expect.objectContaining({ status: 409 }));
+  expect(authorizeAlternate).toHaveBeenCalledOnce();
+  expect(ledger.reservations.read(accountId, id)!.certificate).toBeNull();
   ledger.reservations.commitVerified(accountId,id,previous,certificate,()=>{});
   const cached = ledger.reservations.read(accountId,id)!;
   expect(cached.certificate).toBe(certificate);

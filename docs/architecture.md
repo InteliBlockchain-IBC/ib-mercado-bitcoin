@@ -14,7 +14,7 @@ O MB Wallet Bridge demonstra uma ponte contábil entre dois domínios de saldo d
 - **conta custodial simulada:** saldo interno persistido pelo ledger;
 - **wallet:** saldo tokenizado em uma smart account ERC-4337 na Sepolia.
 
-A transferência nunca é considerada concluída pelo simples envio de uma operação. O ledger primeiro reserva o saldo da origem, registra a operação e só liquida o crédito no destino depois de verificar no servidor a evidência on-chain: o receipt da transação da tesouraria (`mb_to_wallet`) ou o `UserOperationReceipt` do bundler seguido do receipt da transação do bundle (`wallet_to_mb`). Falha comprovada provoca estorno integral da reserva. Após a transmissão, a ausência de recibo mantém a reserva em observação.
+A transferência nunca é considerada concluída pelo simples envio de uma operação. O ledger primeiro reserva o saldo da origem, registra a operação e só liquida o crédito no destino depois de verificar no servidor a evidência on-chain: o receipt da transação da tesouraria (`mb_to_wallet`) ou, em `wallet_to_mb`, a transação RPC do bundle dirigida ao EntryPoint v0.6 por `handleOps`, com o `UserOperationEvent` exato e o `Transfer` no segmento da operação. O bundler apenas ajuda a localizar o bundle. Falha comprovada provoca estorno integral da reserva; ausência ou ambiguidade mantém a reserva em observação.
 
 O sistema não integra sistemas privados do Mercado Bitcoin, ativos reais, mainnet, câmbio ou chaves exportáveis. O contrato usado é um Mock USDC de seis casas decimais, destinado somente à Sepolia.
 
@@ -113,13 +113,11 @@ export interface WalletProvider {
 
 - `submit` em `mb_to_wallet` envia a transação da tesouraria e devolve `{ status: "submitted", txHash }`; em `wallet_to_mb` devolve `awaiting_user_signature`.
 - `observe` em `wallet_to_mb`:
-  1. `eth_getUserOperationReceipt(userOpHash)` no bundler — ausente ⇒ `pending`;
-  2. `sender` diferente da smart account reservada ⇒ `failed`; EntryPoint diferente do v0.6 ⇒ `failed`;
-  3. `success === false` ⇒ `failed` ("UserOperation revertida no EntryPoint.");
-  4. o `Transfer(smartAccount → tesouraria, units)` do Mock USDC precisa estar entre os **logs da própria UserOperation** (um bundle pode conter outras UserOperations do mesmo sender);
-  5. `verifyTransfer` independente, via Alchemy, sobre `receipt.receipt.transactionHash` (chainId, status, token, origem, destino e valor).
-  O hash da transação do bundle é devolvido em `ObservationResult.txHash` e persistido pelo ledger (`tx_hash`).
-- Erros de RPC/bundler propagam e o ledger marca `unknown`, mantendo a reserva.
+  1. usa `eth_getUserOperationReceipt(userOpHash)` no bundler somente para descobrir o hash do bundle; ausência ⇒ `pending`;
+  2. lê a transação e o receipt via RPC, exige identidades de transação/bloco coerentes, logs não removidos em ordem de `logIndex`, calldata canônico de `handleOps` no EntryPoint v0.6 contendo a operação de hash e sender esperados, um único `BeforeExecution` e o `UserOperationEvent` correspondente;
+  3. aceita o `Transfer(smartAccount → tesouraria, units)` apenas entre `BeforeExecution`/evento anterior e o `UserOperationEvent` alvo;
+  4. persiste o hash do bundle somente junto de uma conclusão independente: confirmação ou falha terminal atribuída. `handleAggregatedOps` permanece indeterminado, pois sua ordem de validação exige segmentação própria.
+- Erros ou evidência insuficiente propagam/retornam `pending`; o ledger mantém a reserva em `unknown` ou `submitted`. O payload assinado tem no máximo três broadcasts; depois disso ele é removido, e a operação permanece em observação de cadência reduzida.
 
 ### Browser (resumo)
 
@@ -148,7 +146,7 @@ O componente cliente fica em `src/components/privy/`. Antes de assinar, o browse
 | Não negatividade | Saldos disponíveis e reservas nunca ficam abaixo de zero. |
 | Reserva exclusiva | Uma transferência em processamento reduz a origem e aumenta apenas a reserva correspondente. |
 | Crédito condicionado | O destino é creditado uma única vez e somente depois de receipt on-chain validado. |
-| Estorno | `failed` ou `timeout` devolvem exatamente a reserva à origem e não creditam o destino. |
+| Estorno | `failed` devolve exatamente a reserva à origem e não credita o destino. No simulador, o resultado `timeout` termina como `failed`; após envio on-chain, timeout de observação mantém `unknown` e a reserva, sem estorno. |
 | Idempotência | `(account_id, idempotency_key)` é único; reaplicação retorna a mesma transferência. |
 | Hash único | `user_op_hash`, quando existente, é único (índice parcial). `tx_hash` é único para envios diretos da tesouraria; em `wallet_to_mb` ele pode se repetir, pois um bundle pode conter várias UserOperations legítimas — a unicidade da devolução é garantida pelo `user_op_hash`. |
 
@@ -169,19 +167,19 @@ Cada mudança composta de saldo e estado deve ocorrer na mesma transação SQLit
 
 ```text
 mb_to_wallet:  reserva ─► processing ─(tesouraria envia)─► submitted ─(receipt + Transfer)─► confirmed
-                                  └─ erro antes do hash ─► failed          ├─ revert/divergência ─► failed
-                                                                           └─ RPC falha ─► unknown ─► …
-wallet_to_mb:  reserva ─► awaiting_user_signature ─(userOpHash)─► submitted ─(UserOp receipt + Transfer)─► confirmed
-                                  └─ sem assinatura no prazo ─► failed     ├─ revert / sender errado ─► failed
+                                  └─ erro antes do hash ─► failed          ├─ revert comprovado ─► failed
+                                                                           └─ RPC falha/evidência divergente ─► unknown ─► …
+wallet_to_mb:  reserva ─► awaiting_user_signature ─(userOpHash)─► submitted ─(UserOperationEvent + Transfer)─► confirmed
+                                  └─ sem assinatura no prazo ─► failed     ├─ evidência insuficiente ─► unknown ─► …
                                                                            └─ bundler/RPC falha ─► unknown ─► …
 ```
 
 | Estado | Reserva | Saldo destino | Evidência persistida |
 | --- | --- | --- | --- |
 | `processing` / `awaiting_user_signature` | Mantida | Não altera | chave de idempotência, origem/destino/unidades. |
-| `submitted` / `unknown` | Mantida | Não altera | `tx_hash` (tesouraria) ou `user_op_hash` (+ `tx_hash` do bundle quando conhecido). |
+| `submitted` / `unknown` | Mantida | Não altera | `tx_hash` da tesouraria ou `user_op_hash`; o `tx_hash` do bundle só é gravado após conclusão independente. |
 | `confirmed` | Consome | Crédito único | receipt validado e `tx_hash`. |
-| `failed` | Devolve à origem | Não altera | motivo (revert, sender, divergência ou expiração). |
+| `failed` | Devolve à origem | Não altera | motivo terminal atribuído (revert da transação direta, `UserOperationEvent success=false` exato vinculado a uma reserva durável pelo payload assinado ou expiração antes do envio). Linhas AA legadas vinculadas apenas por hash mantêm a reserva em `unknown` diante de falha, até conciliação manual. |
 
 ### MB → Wallet
 
@@ -197,7 +195,7 @@ wallet_to_mb:  reserva ─► awaiting_user_signature ─(userOpHash)─► subm
 1. A API valida sessão, Sepolia, smart account vinculada, valor e `Idempotency-Key`.
 2. Em uma transação SQL: `wallet_cents -= X` e `wallet_reserved += X`; cria `transfer` em `awaiting_user_signature` com `from = smartAccount`, `to = tesouraria` e expõe `signatureRequest`.
 3. No browser, a EOA embedded assina a UserOperation da smart account com `MockUSDC.transfer(TREASURY_ADDRESS, X * 10_000)`; o browser registra a operação assinada em `POST /api/transfers/{id}/rpc`. O servidor calcula e persiste o `userOpHash` e o reconciliador transmite ao bundler.
-4. O reconciliador consulta o receipt da UserOperation e valida sender, sucesso, logs da UserOperation e a transação do bundle (seção 4).
+4. O reconciliador usa o bundler apenas para descobrir o hash do bundle; sender, sucesso, escopo dos logs e `Transfer` são validados no receipt da transação lido via RPC (seção 4).
 5. Se confirmado: `wallet_reserved -= X` e `custodial_cents += X`; grava `tx_hash`.
 6. Se falhar de forma comprovada ou se o prazo para receber a assinatura terminar: `wallet_reserved -= X` e `wallet_cents += X`; grava o motivo.
 

@@ -1,7 +1,7 @@
 import type { Ledger } from "../domain/ledger.ts";
 import type { EvidenceSnapshot } from "../domain/reservation-store.ts";
 import type { ProofTrust, ReservationCertificate, ReservationExpected } from "../domain/reservation-types.ts";
-import { parseReservationCertificate, parseReservationCertificateBytes, reservationExpected, serializeReservationCertificate } from "../domain/reservation-certificate.ts";
+import { parseReservationCertificate, parseReservationCertificateBytes, reservationExpected, sameReservationAttestation, serializeReservationCertificate } from "../domain/reservation-certificate.ts";
 import { BridgeError } from "../domain/money.ts";
 import { assertSameOrigin, errorResponse, readJsonValue, responseJson, sessionToken } from "./http.ts";
 import { FixedWindowRateLimiter } from "./rate-limiter.ts";
@@ -58,6 +58,7 @@ export class ReservationProofService {
       const certificate = evidence.certificate !== null
         ? this.cachedCertificate(evidence.certificate, expected)
         : await this.generate(evidence, request.signal);
+      if (!sameReservationAttestation(certificate, evidence.capture)) throw changed();
       assertSession();
       const publicKey = ledger.reservations.verificationKey.export({ format: "pem", type: "spki" }).toString();
       const verified = await this.work({ operation: "reservation_verify", certificate, expected, publicKey }, request.signal);

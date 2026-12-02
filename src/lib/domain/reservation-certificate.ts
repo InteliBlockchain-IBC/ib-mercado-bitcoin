@@ -97,6 +97,14 @@ function attestation(value: unknown): ReservationAttestation {
 export function publicReservation(capture: ReservationAttestation): ReservationAttestation {
   return attestation({context:capture.context,beforeCommitment:capture.beforeCommitment,afterCommitment:capture.afterCommitment,keyId:capture.keyId,signature:capture.signature});
 }
+export function sameReservationAttestation(left: unknown, right: unknown): boolean {
+  try {
+    return JSON.stringify(publicReservation(left as ReservationAttestation))
+      === JSON.stringify(publicReservation(right as ReservationAttestation));
+  } catch {
+    return false;
+  }
+}
 export function createReservationCapture(value: ReservationContext, beforeValue: ReservationState, afterValue: ReservationState, signer: ReservationSigner): ReservationCapture {
   const context = parseReservationContext(value), before = state(beforeValue), after = state(afterValue);
   transition(context,before,after);

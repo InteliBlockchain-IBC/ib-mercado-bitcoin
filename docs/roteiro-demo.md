@@ -100,7 +100,7 @@ A ordem sugerida é 3 → 5 → 4: o reinício da seção 5 já sobe o servidor 
 
 **Dizer:**
 - "O navegador monta a UserOperation, a EOA assina e o envio ao bundler Pimlico passa pelo nosso proxy autenticado `/api/rpc`: a chave do bundler e a URL do RPC nunca saem do servidor."
-- "O navegador só informa o `userOpHash`. Isso é um ponteiro, não uma prova: o servidor busca o receipt no bundler, confere `sender`, EntryPoint, `success`, o `Transfer` dentro dos logs **desta** UserOperation e ainda verifica a transação via RPC."
+- "O navegador só informa o `userOpHash`, que é um ponteiro, não uma prova. O bundler só revela um possível bundle; o servidor lê a transação e o receipt via RPC, exige uma chamada direta a `handleOps` no EntryPoint v0.6, ancora a execução em `BeforeExecution` e confere o `UserOperationEvent` exato. Só confirma quando há exatamente o `Transfer` reservado no segmento daquela operação."
 - "Sem paymaster: a smart account pagou o gas com ETH de teste — repare no saldo de gas no card."
 
 ### 3.4 Comprovante privado da reserva
@@ -202,7 +202,7 @@ Ao final da demo, feche esse terminal ou rode `Remove-Item Env:POC_SIGNATURE_TIM
 
 **Por que sem paymaster?** Escopo e simplicidade: o paymaster ficou fora do roadmap. A smart account paga o próprio gas em ETH Sepolia e a tesouraria paga o gas dos envios MB → wallet. Um paymaster patrocinado seria o próximo passo para o usuário não precisar de ETH.
 
-**Por que o servidor não confia no hash do cliente?** Porque o navegador é não confiável. O `userOpHash` só aponta onde procurar; a liquidação exige receipt do bundler com `sender` e EntryPoint corretos, `success`, o `Transfer` exato nos logs da própria UserOperation e a verificação independente da transação via RPC (rede, contrato, remetente, destinatário e valor em 6 decimais). Hashes são únicos no banco.
+**Por que o servidor não confia no hash do cliente?** Porque o navegador e o bundler não são autoridades de liquidação. O bundler só revela um possível hash de bundle; transação e receipt RPC precisam ter identidades coerentes, e o calldata canônico de `handleOps` no EntryPoint v0.6 deve conter a operação cujo hash calculado e sender correspondam ao vínculo esperado. O receipt precisa conter `BeforeExecution` e o `UserOperationEvent` exatos. Exatamente um `Transfer` no segmento confirma; `success: false` exato só permite estorno de uma reserva durável vinculada pelo payload assinado. Linhas AA legadas vinculadas apenas por hash mantêm a reserva em `unknown` para conciliação manual diante de falha. `handleAggregatedOps` fica indeterminado. O hash do bundle só é persistido junto de um desfecho independente suportado.
 
 **O que é simulado e o que é real?** Simulados: a conta custodial do MB (ledger SQLite), o login demo com código na tela e a tesouraria como representante do MB. Reais: o token Mock USDC na Sepolia, as transações, a smart account, a assinatura Privy e o bundler. Nada usa ativos de valor ou APIs do Mercado Bitcoin.
 

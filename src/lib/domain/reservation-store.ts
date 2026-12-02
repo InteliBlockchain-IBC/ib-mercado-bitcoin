@@ -2,7 +2,7 @@ import { createHash, createPublicKey, randomUUID, type KeyObject } from "node:cr
 import { DatabaseSync } from "node:sqlite";
 import type { ProviderMode } from "./contracts.ts";
 import { BridgeError } from "./money.ts";
-import { RESERVATION_CERTIFICATE_MAX_BYTES, createReservationCapture, parseReservationCapture, publicReservation, verifyReservationAttestation, type ReservationCapture, type ReservationContext, type ReservationState } from "./reservation-certificate.ts";
+import { RESERVATION_CERTIFICATE_MAX_BYTES, createReservationCapture, parseReservationCapture, sameReservationAttestation, verifyReservationAttestation, type ReservationCapture, type ReservationContext, type ReservationState } from "./reservation-certificate.ts";
 import { reservationKeyId, type ReservationKeys } from "../server/reservation-key.ts";
 
 export const RESERVATION_EVIDENCE_COLUMNS = "transfer_id TEXT PRIMARY KEY REFERENCES transfers(id) ON DELETE CASCADE, capture TEXT NOT NULL, certificate TEXT";
@@ -135,7 +135,7 @@ export class ReservationEvidenceStore {
       if (Buffer.byteLength(certificate) > RESERVATION_CERTIFICATE_MAX_BYTES) throw changed();
       let parsed: unknown;
       try { parsed = JSON.parse(certificate); } catch { throw changed(); }
-      if (!verifyReservationAttestation(parsed,this.verificationKey) || JSON.stringify(publicReservation(parsed as ReservationCapture)) !== JSON.stringify(publicReservation(current.capture))) throw changed();
+      if (!verifyReservationAttestation(parsed,this.verificationKey) || !sameReservationAttestation(parsed,current.capture)) throw changed();
       const result = this.db.prepare("UPDATE reservation_evidence SET certificate=? WHERE transfer_id=? AND capture=? AND certificate IS ?").run(certificate,id,JSON.stringify(current.capture),current.certificate);
       if (Number(result.changes) !== 1) throw changed();
     });
