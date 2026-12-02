@@ -1,5 +1,6 @@
 // SERVER-ONLY: usa a tesouraria e o segredo do app Privy. Nunca importe em componentes cliente.
-import { PrivyClient } from "@privy-io/server-auth";
+import { PrivyClient } from "@privy-io/node";
+import { createPrivyAuthAdapter } from "./privy-auth-adapter.ts";
 import { createPublicClient, getAddress, http, isAddress, isAddressEqual } from "viem";
 import { sepolia } from "viem/chains";
 import {
@@ -296,7 +297,7 @@ export function getPrivyAuthClient(env: NodeJS.ProcessEnv = process.env): PrivyA
     if (!appId || !secret) {
       throw new BridgeError("MISSING_CONFIG", "PRIVY_APP_ID e PRIVY_APP_SECRET devem estar configurados no servidor.", 503);
     }
-    privyAuthClient = new PrivyClient(appId, secret);
+    privyAuthClient = createPrivyAuthAdapter(new PrivyClient({ appId, appSecret: secret }));
   }
   return privyAuthClient;
 }

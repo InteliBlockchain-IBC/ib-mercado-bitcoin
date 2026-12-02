@@ -81,8 +81,8 @@ function operation(overrides: Partial<PersistedOperation> = {}): PersistedOperat
   };
 }
 
-test("dependência @privy-io/server-auth está instalada e expõe PrivyClient", async () => {
-  const privy = await import("@privy-io/server-auth");
+test("dependência @privy-io/node está instalada e expõe PrivyClient", async () => {
+  const privy = await import("@privy-io/node");
   assert.equal(typeof privy.PrivyClient, "function");
 });
 
