@@ -1,0 +1,17 @@
+{
+  "schema": "mbwb.reservation.certificate.v1",
+  "protocol": "ultrahonk-evm-zk",
+  "compiler": "1.0.0-beta.20",
+  "sdk": "5.0.0-nightly.20260324",
+  "backend": "Wasm",
+  "compilerBinarySha256LinuxX64": "8d397e32bc9e9be633ce1e89d0c350e33e97f9d8938b2ddda5d5c0365023dbb2",
+  "sourceFilesSha256": "7742cbfbfd202dd698246d48fb8548c4ac24b08a860f2c1d5f1ce43878ddcf67",
+  "artifactFileSha256": "b4ca3a683ad3e45e475d0007b39ed823a80a394ce14f30a991e8b6475a0c4592",
+  "circuitDigest": "d38f8952f2ffa80a9edf7944defcfb3d5a2756dab38929cf8a314771d8319712",
+  "verificationKeyDigest": "03a145e6173c2003d213bdb43e825d406a962cb5f78023874b887949ab2c806c",
+  "verificationKeyFileSha256": "9206fc8b5ca7b355b901184c7012b857378728c663eaea5f9d39aacb80f51fca",
+  "verificationKeyBytes": 1888,
+  "parameterManifestSha256": "efe9dd8bc1834d9425462405e88ddee98e092b682501ef37a22203d724ebfbf1",
+  "publicInputs": 100,
+  "proofBytes": 8768
+}
