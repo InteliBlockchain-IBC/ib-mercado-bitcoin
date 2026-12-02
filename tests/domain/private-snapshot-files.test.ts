@@ -1,6 +1,6 @@
 import { test, onTestFinished, vi } from "vitest";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync, symlinkSync, statSync, readFileSync, mkdirSync, existsSync, readdirSync, openSync, renameSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync, symlinkSync, statSync, readFileSync, mkdirSync, existsSync, readdirSync, openSync, renameSync, linkSync, chmodSync } from "node:fs";
 import type * as NodeFs from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -10,7 +10,7 @@ import { childEnvironment } from "../../src/lib/server/child-environment.ts";
 
 vi.mock("node:fs", async (importOriginal) => {
   const fs = await importOriginal<typeof NodeFs>();
-  return { ...fs, openSync: vi.fn(fs.openSync), constants: { ...fs.constants, O_NOFOLLOW: undefined } };
+  return { ...fs, openSync: vi.fn(fs.openSync), linkSync: vi.fn(fs.linkSync), constants: { ...fs.constants, O_NOFOLLOW: undefined } };
 });
 
 test("passes only portable runtime environment variables to proof children", () => {
@@ -113,5 +113,22 @@ test.skipIf(process.platform === "win32")("a POSIX file-size limit never publish
   });
   assert.equal(result.status, 0, result.stderr);
   assert.equal(existsSync(path), false);
+  assert.deepEqual(readdirSync(dir), []);
+});
+
+test("refuses a replaced staging inode instead of reporting a successful publication", () => {
+  const dir = directory(); const destination = join(dir, "output.json");
+  const nativeLink = vi.mocked(linkSync).getMockImplementation()!;
+  vi.mocked(linkSync).mockImplementationOnce((source, target) => {
+    rmSync(source);
+    writeFileSync(source, '{"attacker":true}', { mode: 0o600 });
+    return nativeLink(source, target);
+  });
+  assert.throws(() => writeJsonExclusive(destination, { trusted: true }), /PROOF_OUTPUT/);
+});
+
+test.skipIf(process.platform === "win32")("refuses publishing secret artifacts in a directory writable by other principals", () => {
+  const dir = directory(); chmodSync(dir, 0o777);
+  assert.throws(() => writeJsonExclusive(join(dir, "output.json"), { trusted: true }), /PROOF_OUTPUT/);
   assert.deepEqual(readdirSync(dir), []);
 });

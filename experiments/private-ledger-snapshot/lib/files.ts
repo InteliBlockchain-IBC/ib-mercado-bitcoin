@@ -1,62 +1,49 @@
-import { constants, openSync, closeSync, lstatSync, fstatSync, readSync, writeFileSync, mkdirSync, linkSync, unlinkSync } from "node:fs";
+import { openSync, closeSync, lstatSync, fstatSync, writeFileSync, mkdirSync, linkSync, unlinkSync, statSync, realpathSync, fsyncSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { dirname, join } from "node:path";
 
-export function readBytes(path: string, maximumBytes: number): Buffer {
-  let fd: number | undefined;
-  try {
-    const before = lstatSync(path, { bigint: true });
-    if (!before.isFile()) throw new Error();
-    fd = openSync(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
-    const stat = fstatSync(fd, { bigint: true });
-    const after = lstatSync(path, { bigint: true });
-    if (!stat.isFile() || !after.isFile() || stat.size > BigInt(maximumBytes)
-      || before.dev !== stat.dev || before.ino !== stat.ino
-      || after.dev !== stat.dev || after.ino !== stat.ino) throw new Error();
-    const bytes = Buffer.alloc(maximumBytes + 1);
-    let length = 0;
-    while (length < bytes.length) {
-      const count = readSync(fd, bytes, length, bytes.length - length, null);
-      if (!count) break;
-      length += count;
-    }
-    if (length > maximumBytes) throw new Error();
-    return bytes.subarray(0, length);
-  } catch {
-    throw new Error("INVALID_PROOF_FILE: arquivo ausente, inválido ou acima do limite.");
-  } finally {
-    if (fd !== undefined) closeSync(fd);
-  }
-}
+export { readBytes, readJson } from "./read-files.ts";
 
-export function readJson(path: string, maximumBytes: number): unknown {
+/** Publicação exclusiva exige uma pasta protegida; no Windows, vale a ACL herdada. */
+export function writeBytesExclusive(path: string, value: string | Uint8Array): void {
+  let temporary: string | undefined;
+  let fd: number | undefined;
+  let identity: { dev: bigint; ino: bigint } | undefined;
   try {
-    return JSON.parse(readBytes(path, maximumBytes).toString("utf8"));
+    const parent = realpathSync(dirname(path));
+    if (process.platform !== "win32") {
+      for (let directory = parent; ; directory = dirname(directory)) {
+        const stat = statSync(directory);
+        if ((stat.mode & 0o022) !== 0 && (stat.mode & 0o1000) === 0) throw new Error();
+        if (directory === dirname(directory)) break;
+      }
+    }
+    temporary = join(parent, `.zk-write-${randomUUID()}.tmp`);
+    fd = openSync(temporary, "wx", 0o600);
+    identity = fstatSync(fd, { bigint: true });
+    writeFileSync(fd, value);
+    fsyncSync(fd);
+    const staged = lstatSync(temporary, { bigint: true });
+    if (!staged.isFile() || staged.dev !== identity.dev || staged.ino !== identity.ino) throw new Error();
+    linkSync(temporary, path);
+    const installed = lstatSync(path, { bigint: true });
+    if (!installed.isFile() || installed.dev !== identity.dev || installed.ino !== identity.ino) throw new Error();
   } catch {
-    throw new Error("INVALID_PROOF_FILE: arquivo ausente, inválido ou acima do limite.");
+    throw new Error("PROOF_OUTPUT_EXISTS_OR_UNWRITABLE: escolha um destino novo em uma pasta protegida.");
+  } finally {
+    try {
+      if (temporary && identity) {
+        const current = lstatSync(temporary, { bigint: true });
+        if (current.dev === identity.dev && current.ino === identity.ino) unlinkSync(temporary);
+      }
+    } finally {
+      if (fd !== undefined) closeSync(fd);
+    }
   }
 }
 
 export function writeJsonExclusive(path: string, value: unknown): void {
-  const temporary = join(dirname(path), `.zk-write-${randomUUID()}.tmp`);
-  let created = false;
-  try {
-    try {
-      const fd = openSync(temporary, "wx", 0o600);
-      created = true;
-      try {
-        writeFileSync(fd, `${JSON.stringify(value, null, 2)}\n`);
-      } finally {
-        closeSync(fd);
-      }
-      // Publica o arquivo completo sem substituir um destino que já exista.
-      linkSync(temporary, path);
-    } finally {
-      if (created) unlinkSync(temporary);
-    }
-  } catch {
-    throw new Error("PROOF_OUTPUT_EXISTS_OR_UNWRITABLE: escolha um destino novo e gravável.");
-  }
+  writeBytesExclusive(path, `${JSON.stringify(value, null, 2)}\n`);
 }
 
 export function createPrivateDirectory(path: string): void {
