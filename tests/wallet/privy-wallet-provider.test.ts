@@ -89,8 +89,8 @@ test("dependência @privy-io/server-auth está instalada e expõe PrivyClient", 
 test("route fixa origem, destino e unidades de 6 decimais em cada sentido", () => {
   const { provider } = makeProvider();
   assert.equal(provider.mode, "privy");
-  assert.deepEqual(provider.route("mb_to_wallet", USER.toLowerCase(), 1_250n), { from: TREASURY, to: USER, amountUnits: 12_500_000n });
-  assert.deepEqual(provider.route("wallet_to_mb", USER, 1n), { from: USER, to: TREASURY, amountUnits: 10_000n });
+  assert.deepEqual(provider.route("mb_to_wallet", USER.toLowerCase(), 1_250n), { token: TOKEN, from: TREASURY, to: USER, amountUnits: 12_500_000n });
+  assert.deepEqual(provider.route("wallet_to_mb", USER, 1n), { token: TOKEN, from: USER, to: TREASURY, amountUnits: 10_000n });
   assert.throws(() => provider.route("mb_to_wallet", "not-an-address", 1n), (e: unknown) => e instanceof BridgeError && e.code === "WALLET_INACTIVE");
 });
 

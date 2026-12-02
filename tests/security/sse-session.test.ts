@@ -1,3 +1,4 @@
+import { syntheticLedger } from "../helpers/synthetic-ledger.ts";
 import { test, vi, afterEach, onTestFinished } from "vitest";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
@@ -23,7 +24,7 @@ function login(ledger: Ledger, email: string, now = NOW) {
 }
 
 function fixture() {
-  const ledger = new Ledger(":memory:");
+  const ledger = syntheticLedger(":memory:");
   onTestFinished(() => ledger.close());
   return ledger;
 }

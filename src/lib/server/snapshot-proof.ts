@@ -5,7 +5,7 @@ import { createPrivateSnapshot, parseExpectedSnapshot, publicSnapshot, type Priv
 import { parsePrivateProof, PRIVATE_PROOF_BYTES } from "../domain/private-proof.ts";
 import { assertSameOrigin, errorResponse, readJsonValue, responseJson, sessionToken } from "./http.ts";
 import { FixedWindowRateLimiter } from "./rate-limiter.ts";
-import { runProofWorker, type ProofRunner, type ProofWork } from "./proof-worker.ts";
+import { runProofWorker, type SnapshotProofRunner, type SnapshotProofWork } from "./proof-worker.ts";
 import manifest from "../../../experiments/private-ledger-snapshot/manifest.json" with { type: "json" };
 
 const BASE = "/api/security/snapshot";
@@ -32,10 +32,10 @@ export class SnapshotProofService {
   private readonly proofLimit = new FixedWindowRateLimiter(2, 60_000);
   private readonly verifyLimit = new FixedWindowRateLimiter(12, 60_000);
 
-  private readonly run: ProofRunner;
+  private readonly run: SnapshotProofRunner;
   private readonly now: () => number;
 
-  constructor(run: ProofRunner = runProofWorker, now = Date.now) {
+  constructor(run: SnapshotProofRunner = runProofWorker, now = Date.now) {
     this.run = run;
     this.now = now;
   }
@@ -96,10 +96,10 @@ export class SnapshotProofService {
     return responseJson({ valid: result.valid, checkedAt: new Date(this.now()).toISOString() });
   }
 
-  private async work(input: ProofWork, signal: AbortSignal): Promise<unknown> {
+  private async work(input: SnapshotProofWork, signal: AbortSignal): Promise<unknown> {
     this.busy = true;
     try { return await this.run(input, signal); }
-    catch { console.error("Processo ZK indisponível"); throw unavailable(); }
+    catch (error) { if (error instanceof BridgeError && error.status === 429) throw error; console.error("Processo ZK indisponível"); throw unavailable(); }
     finally { this.busy = false; }
   }
 

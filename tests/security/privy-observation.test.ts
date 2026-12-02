@@ -1,3 +1,4 @@
+import { syntheticLedger } from "../helpers/synthetic-ledger.ts";
 import { test, onTestFinished } from "vitest";
 import assert from "node:assert/strict";
 import { encodeAbiParameters, encodeEventTopics, getAddress } from "viem";
@@ -147,7 +148,7 @@ function ledgerFixture() {
     userOperations: { getUserOperationReceipt: async () => receipt },
     verify: async () => verifyResult,
   });
-  const ledger = new Ledger(":memory:", provider, { observationTimeoutMs: 1_000, signatureTimeoutMs: 10_000 });
+  const ledger = syntheticLedger(":memory:", provider, { observationTimeoutMs: 1_000, signatureTimeoutMs: 10_000 });
   onTestFinished(() => ledger.close());
   ledger.requestCode("privy@example.com", NOW);
   const login = ledger.login("privy@example.com", "123456", NOW);

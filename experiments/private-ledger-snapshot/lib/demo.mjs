@@ -1,3 +1,4 @@
+import { syntheticLedger } from "../../../tests/helpers/synthetic-ledger.ts";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { mkdtempSync } from "node:fs";
@@ -15,7 +16,7 @@ const CLI = fileURLToPath(new URL("../scripts/cli.mjs", import.meta.url));
 
 async function syntheticSnapshot(directory) {
   const database = join(directory, "synthetic.sqlite");
-  const ledger = new Ledger(database);
+  const ledger = syntheticLedger(database);
   try {
     ledger.requestCode("zk-demo@example.com", 1_000);
     const { token } = ledger.login("zk-demo@example.com", "123456", 1_000);

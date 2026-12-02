@@ -1,3 +1,4 @@
+import { syntheticLedger } from "../helpers/synthetic-ledger.ts";
 import { afterEach, describe, expect, it } from "vitest";
 import { Ledger } from "../../src/lib/domain/ledger.ts";
 import { createPrivateProof, PRIVATE_PROOF_BYTES } from "../../src/lib/domain/private-proof.ts";
@@ -9,7 +10,7 @@ import { simulatedWalletProvider } from "../../src/lib/wallet/wallet-provider.ts
 let ledgers: readonly Ledger[] = [];
 afterEach(() => { for (const ledger of ledgers) ledger.close(); ledgers = []; });
 function setup() {
-  const ledger = new Ledger(":memory:");
+  const ledger = syntheticLedger(":memory:");
   ledgers = [...ledgers, ledger];
   const login = (email: string) => {
     ledger.requestCode(email);
@@ -40,7 +41,7 @@ describe("API ZK da conta atual", () => {
   });
 
   it("recusa modo Privy sem chamar a toolchain", async () => {
-    const ledger = new Ledger(":memory:", {
+    const ledger = syntheticLedger(":memory:", {
       mode: "privy",
       activate: simulatedWalletProvider.activate,
       route: simulatedWalletProvider.route,

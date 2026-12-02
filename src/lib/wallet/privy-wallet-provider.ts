@@ -92,15 +92,15 @@ export class PrivyWalletProvider implements WalletProvider {
   }
 
   route(direction: Direction, walletAddress: string, amountCents: bigint): TransferRoute {
-    const { treasury } = this.deps();
+    const { treasury, token } = this.deps();
     if (!isAddress(walletAddress, { strict: false })) {
       throw new BridgeError("WALLET_INACTIVE", "Vincule a embedded wallet Privy antes de transferir.", 409);
     }
     const wallet = getAddress(walletAddress);
     const treasuryAddress = getAddress(treasury.address);
     return direction === "mb_to_wallet"
-      ? { from: treasuryAddress, to: wallet, amountUnits: centsToUnits(amountCents) }
-      : { from: wallet, to: treasuryAddress, amountUnits: centsToUnits(amountCents) };
+      ? { token, from: treasuryAddress, to: wallet, amountUnits: centsToUnits(amountCents) }
+      : { token, from: wallet, to: treasuryAddress, amountUnits: centsToUnits(amountCents) };
   }
 
   async submit(operation: PersistedOperation): Promise<SubmitResult> {

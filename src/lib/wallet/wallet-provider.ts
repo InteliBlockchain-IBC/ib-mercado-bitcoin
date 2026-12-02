@@ -29,6 +29,7 @@ export interface PersistedOperation {
 
 /** Endereços on-chain esperados para uma operação, fixados no momento da reserva. */
 export interface TransferRoute {
+  token: string | null;
   from: string | null;
   to: string | null;
   amountUnits: bigint | null;
@@ -76,7 +77,7 @@ export class SimulatedWalletProvider implements WalletProvider {
   }
 
   route(): TransferRoute {
-    return { from: null, to: null, amountUnits: null };
+    return { token: null, from: null, to: null, amountUnits: null };
   }
 
   submit(_operation: PersistedOperation, now: number): SubmitResult {

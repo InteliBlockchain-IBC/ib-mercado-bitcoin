@@ -1,3 +1,4 @@
+import { syntheticLedger } from "../helpers/synthetic-ledger.ts";
 import { test, vi, afterEach } from "vitest";
 import assert from "node:assert/strict";
 import { Ledger } from "../../src/lib/domain/ledger.ts";
@@ -33,7 +34,7 @@ async function nextState(reader: ReadableStreamDefaultReader<Uint8Array>, buffer
 test("SSE envia o estado ao conectar, a cada mudança, deduplica e fecha ao abortar", async () => {
   vi.useFakeTimers({ toFake: ["Date", "setInterval", "clearInterval"] });
   vi.setSystemTime(1_000);
-  const ledger = new Ledger(":memory:");
+  const ledger = syntheticLedger(":memory:");
   try {
     const { token, accountId } = login(ledger);
     const abort = new AbortController();
@@ -63,7 +64,7 @@ test("SSE envia o estado ao conectar, a cada mudança, deduplica e fecha ao abor
 });
 
 test("SSE de outra conta não recebe mudanças alheias", async () => {
-  const ledger = new Ledger(":memory:");
+  const ledger = syntheticLedger(":memory:");
   try {
     const a = login(ledger, "a@example.com");
     const b = login(ledger, "b@example.com");

@@ -1,3 +1,4 @@
+import { syntheticLedger } from "../../../tests/helpers/synthetic-ledger.ts";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -17,7 +18,7 @@ const cli = fileURLToPath(new URL("../scripts/cli.mjs", import.meta.url));
 test("proves an actual reserved ledger snapshot and independently rejects altered public values and proof", { timeout: 120_000 }, async () => {
   const dir = mkdtempSync(join(tmpdir(), "mb-zk-crypto-"));
   const path = join(dir, "synthetic.sqlite");
-  const ledger = new Ledger(path);
+  const ledger = syntheticLedger(path);
   try {
     ledger.requestCode("synthetic@example.com", 1_000);
     const { token } = ledger.login("synthetic@example.com", "123456", 1_000);

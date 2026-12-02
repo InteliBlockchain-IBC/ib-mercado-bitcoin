@@ -2,22 +2,46 @@ import { spawn } from "node:child_process";
 import { resolve } from "node:path";
 import { BridgeError } from "../domain/money.ts";
 import type { ExpectedSnapshot, PrivateSnapshot } from "../domain/private-snapshot.ts";
+import type { ReservationCapture, ReservationCertificate, ReservationExpected } from "../domain/reservation-types.ts";
 import { childEnvironment } from "./child-environment.ts";
 
-export type ProofWork =
+export type SnapshotProofWork =
   | { operation: "prove"; snapshot: PrivateSnapshot }
   | { operation: "verify"; proof: unknown; expected: ExpectedSnapshot };
+export type ReservationProofWork =
+  | { operation: "reservation_prove"; capture: ReservationCapture }
+  | { operation: "reservation_verify"; certificate: ReservationCertificate; expected: ReservationExpected; publicKey: string };
+export type ProofWork = SnapshotProofWork | ReservationProofWork;
 export type ProofRunner = (input: ProofWork, signal: AbortSignal) => Promise<unknown>;
+export type SnapshotProofRunner = (input: SnapshotProofWork, signal: AbortSignal) => Promise<unknown>;
+export type ReservationProofRunner = (input: ReservationProofWork, signal: AbortSignal) => Promise<unknown>;
 const WORKER_TIMEOUT_MS = 60_000;
 const OUTPUT_LIMIT = 64 * 1024;
 
+const admission = globalThis as typeof globalThis & { mbProofWorkerActive?: boolean };
+
 export const runProofWorker: ProofRunner = async (input, signal) => {
   if (signal.aborted) throw unavailable();
+  if (admission.mbProofWorkerActive) throw new BridgeError("PROOF_BUSY", "O verificador está ocupado. Aguarde a conclusão da prova.", 429);
+  admission.mbProofWorkerActive = true;
+  try {
+    const encoded = JSON.stringify(input);
+    if (Buffer.byteLength(encoded) > OUTPUT_LIMIT) throw unavailable();
+    return await execute(input, encoded, signal);
+  } finally { admission.mbProofWorkerActive = false; }
+};
+
+function execute(input: ProofWork, encoded: string, signal: AbortSignal): Promise<unknown> {
   const { promise, resolve: accept, reject } = Promise.withResolvers<unknown>();
   const grouped = process.platform !== "win32";
-  const child = spawn(process.execPath, [resolve("experiments/private-ledger-snapshot/scripts/web-worker.mjs")], {
+  const script = input.operation.startsWith("reservation_")
+    ? "experiments/private-reservation/scripts/web-worker.mjs"
+    : "experiments/private-ledger-snapshot/scripts/web-worker.mjs";
+  const child = spawn(process.execPath, [resolve(script)], {
     cwd: process.cwd(), detached: grouped, stdio: ["pipe", "ignore", "ignore", "pipe"],
-    env: { ...childEnvironment(), NODE_ENV: "production" }, windowsHide: true,
+    env: { ...childEnvironment(), NODE_ENV: "production",
+      ...(input.operation.startsWith("reservation_") && process.env.MB_RESERVATION_CRS_PATH
+        ? { MB_RESERVATION_CRS_PATH: process.env.MB_RESERVATION_CRS_PATH } : {}) }, windowsHide: true,
   });
   let output = Buffer.alloc(0);
   let failed = false;
@@ -45,9 +69,9 @@ export const runProofWorker: ProofRunner = async (input, signal) => {
     try { accept(JSON.parse(output.toString("utf8"))); }
     catch { reject(unavailable()); }
   });
-  child.stdin?.end(JSON.stringify(input));
+  child.stdin?.end(encoded);
   return promise;
-};
+}
 
 function unavailable(): BridgeError {
   return new BridgeError("PROOF_UNAVAILABLE", "A prova não pôde ser processada. Confira o preparo ZK do servidor e tente novamente.", 503);

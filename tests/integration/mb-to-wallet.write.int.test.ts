@@ -1,3 +1,4 @@
+import { syntheticLedger } from "../helpers/synthetic-ledger.ts";
 // Integração Sepolia COM ESCRITA (opt-in): ATENÇÃO, este teste envia uma transação real assinada
 // pela tesouraria (0,01 Mock USDC para uma smart account nova) e GASTA ETH SEPOLIA DA TESOURARIA
 // em gas. Roda somente com POC_INTEGRATION_WRITE=1 e com ALCHEMY_RPC_URL, PIMLICO_API_KEY,
@@ -38,7 +39,7 @@ describe.skipIf(skip)("Sepolia MB → wallet ponta a ponta (gasta gas da tesoura
   beforeAll(() => {
     dir = mkdtempSync(join(tmpdir(), "mb-bridge-int-"));
     client = sepoliaPublicClient();
-    ledger = new Ledger(join(dir, "bridge.sqlite"), createPrivyWalletProvider(process.env), {
+    ledger = syntheticLedger(join(dir, "bridge.sqlite"), createPrivyWalletProvider(process.env), {
       observationTimeoutMs: 10 * 60_000,
     });
   });

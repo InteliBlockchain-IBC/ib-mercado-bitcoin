@@ -1,3 +1,4 @@
+import { syntheticLedger } from "../helpers/synthetic-ledger.ts";
 import { test, onTestFinished } from "vitest";
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -13,7 +14,7 @@ function login(ledger: Ledger, email = "equipe@example.com") {
   return { ...result, accountId };
 }
 function fixture() {
-  const ledger = new Ledger(":memory:");
+  const ledger = syntheticLedger(":memory:");
   onTestFinished(() => ledger.close());
   const account = login(ledger);
   return { ledger, ...account };
@@ -58,7 +59,7 @@ test("reconciliação inclui frações subcentavo sem perder resíduo durante tr
   assert.equal(state.reconciliation.balanced, true);
 });
 test("login demo exige desafio, valida código, consome desafio e isola sessões", () => {
-  const ledger = new Ledger(":memory:");
+  const ledger = syntheticLedger(":memory:");
   onTestFinished(() => ledger.close());
   expectSyncCode(() => ledger.login("a@example.com", "123456", 1_000), "EXPIRED_CODE");
   ledger.requestCode("a@example.com", 1_000);
@@ -188,13 +189,13 @@ test("chaves são escopadas por conta, reset não afeta outra conta, hashes têm
 test("SQLite preserva sessão, reservas e idempotência entre reinícios", async () => {
   const dir = mkdtempSync(join(tmpdir(), "mb-bridge-test-"));
   const path = join(dir, "ledger.sqlite");
-  let ledger = new Ledger(path);
+  let ledger = syntheticLedger(path);
   try {
     const { accountId, token } = login(ledger);
     await ledger.activateWallet(accountId);
     await ledger.transfer(accountId, { direction: "mb_to_wallet", amount: "12.34" }, "restart-0001", 2_000);
     ledger.close();
-    ledger = new Ledger(path);
+    ledger = syntheticLedger(path);
     assert.equal(ledger.accountForSession(token, 3_000), accountId);
     assert.equal(ledger.state(accountId).balances.custodialReserved, "12.34");
     await ledger.advance(accountId, 4_000);
@@ -212,7 +213,7 @@ test("falha temporária de observação mantém reserva em unknown e reconcilia 
   const path = join(dir, "ledger.sqlite");
   const unavailable = new SimulatedWalletProvider();
   unavailable.observe = () => { throw new Error("RPC temporariamente indisponível"); };
-  let ledger = new Ledger(path, unavailable);
+  let ledger = syntheticLedger(path, unavailable);
   try {
     const { accountId } = login(ledger);
     await ledger.activateWallet(accountId);
@@ -224,7 +225,7 @@ test("falha temporária de observação mantém reserva em unknown e reconcilia 
     expectSyncCode(() => ledger.setNetwork(accountId, 1), "PENDING_TRANSACTION");
     ledger.close();
 
-    ledger = new Ledger(path);
+    ledger = syntheticLedger(path);
     const recovered = await ledger.advance(accountId, 5_000);
     assert.equal(recovered.transactions[0].status, "confirmed");
     assert.equal(recovered.balances.custodialReserved, "0.00");

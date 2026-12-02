@@ -1,3 +1,4 @@
+import { syntheticLedger } from "../helpers/synthetic-ledger.ts";
 import { test, onTestFinished } from "vitest";
 import assert from "node:assert/strict";
 import { Ledger } from "../../src/lib/domain/ledger.ts";
@@ -27,7 +28,7 @@ const fixture = () => ({
 });
 
 function ledgerFixture() {
-  const ledger = new Ledger(":memory:");
+  const ledger = syntheticLedger(":memory:");
   onTestFinished(() => ledger.close());
   ledger.requestCode("synthetic@example.com", 1_000);
   const login = ledger.login("synthetic@example.com", "123456", 1_000);

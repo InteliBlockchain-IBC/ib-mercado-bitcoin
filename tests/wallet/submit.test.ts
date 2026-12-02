@@ -1,3 +1,4 @@
+import { syntheticLedger } from "../helpers/synthetic-ledger.ts";
 import { test, vi, onTestFinished } from "vitest";
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -91,7 +92,7 @@ function login(ledger: Ledger, email: string, wallet: string | null = USER, owne
 
 function fixture(options: { path?: string; observationTimeoutMs?: number; signatureTimeoutMs?: number } = {}) {
   const chain = fakeChain();
-  const ledger = new Ledger(options.path ?? ":memory:", chain.provider(), { privyAppId: "app-public-id", ...options });
+  const ledger = syntheticLedger(options.path ?? ":memory:", chain.provider(), { privyAppId: "app-public-id", ...options });
   onTestFinished(() => { try { ledger.close(); } catch { /* já fechado */ } });
   const accountId = login(ledger, "equipe@example.com");
   return { ledger, accountId, chain };
@@ -455,7 +456,7 @@ test("reinício entre submitted e confirmação retoma a operação sem duplicid
     chain.confirm(out.txHash!);
     chain.includeUserOp(USER_OP, 11_000_000n);
     chain.confirm(BUNDLE_TX);
-    ledger = new Ledger(path, chain.provider());
+    ledger = syntheticLedger(path, chain.provider());
     assert.equal(ledger.state(first.accountId).balances.custodialReserved, "9.00");
     assert.equal(await ledger.reconcileAll(5_000), 2);
     assert.equal(chain.prepareTransfer.mock.calls.length, 0, "não reenvia após reinício");
@@ -488,9 +489,9 @@ test("tesouraria persiste antes do envio, retenta a mesma transação após rein
   assert.equal(first.ledger.state(first.accountId).transactions[0].status, "unknown");
   first.ledger.close();
   try {
-    assert.throws(() => new Ledger(path), code("LEDGER_MODE_MISMATCH"));
+    assert.throws(() => syntheticLedger(path), code("LEDGER_MODE_MISMATCH"));
     const next = fakeChain();
-    const ledger = new Ledger(path, next.provider(), { observationTimeoutMs: MINUTE });
+    const ledger = syntheticLedger(path, next.provider(), { observationTimeoutMs: MINUTE });
     try {
       await ledger.reconcileAll(2_000 + MINUTE);
       assert.equal(next.broadcast.mock.calls[0][0].txHash, txHash);
@@ -564,7 +565,7 @@ test("reconcileAll processa operações de várias contas", async () => {
 
 test("vinculação: EOA vem do Privy, smart account é derivada no servidor e ambas são únicas por conta", async () => {
   const chain = fakeChain();
-  const ledger = new Ledger(":memory:", chain.provider());
+  const ledger = syntheticLedger(":memory:", chain.provider());
   onTestFinished(() => ledger.close());
   const accountId = login(ledger, "privy@example.com", null);
   const client: PrivyAuthClient = {

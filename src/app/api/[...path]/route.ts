@@ -8,6 +8,7 @@ import { FixedWindowRateLimiter, proxyJsonRpc, RPC_BODY_LIMIT_BYTES, rpcCallCoun
 import { stateEventStream } from "../../../lib/server/sse.ts";
 import { parseSignedUserOperation } from "../../../lib/chain/smart-account.ts";
 import { snapshotProofService } from "../../../lib/server/snapshot-proof.ts";
+import { reservationProofService } from "../../../lib/server/reservation-proof.ts";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -40,6 +41,7 @@ export async function GET(request: Request): Promise<Response> {
   try {
     const path = routePath(request);
     const ledger = getLedger();
+    if (path.startsWith("/api/security/reservations/")) return reservationProofService().handle(request, ledger);
     if (path === "/api/events") {
       // SSE: o token é revalidado pelo stream antes do primeiro payload e a cada push/heartbeat.
       const token = sessionToken(request);
@@ -74,6 +76,7 @@ export async function POST(request: Request): Promise<Response> {
     }
     const accountId = ledger.accountForSession(token);
     if (!accountId) throw new BridgeError("UNAUTHORIZED", "Entre na conta de demonstração para continuar.", 401);
+    if (path.startsWith("/api/security/reservations/")) return reservationProofService().handle(request, ledger);
     if (path === "/api/security/snapshot" || path === "/api/security/snapshot/prove" || path === "/api/security/snapshot/verify") {
       return snapshotProofService().handle(request, ledger);
     }

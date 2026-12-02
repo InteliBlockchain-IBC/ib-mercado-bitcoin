@@ -1,3 +1,5 @@
+import { RESERVATION_EVIDENCE_COLUMNS, ReservationEvidenceStore, reservationState } from "./reservation-store.ts";
+import { loadReservationKeys, type ReservationKeys } from "../server/reservation-key.ts";
 import { DatabaseSync } from "node:sqlite";
 import { EventEmitter } from "node:events";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
@@ -7,6 +9,7 @@ import type { BridgeState, Direction, ProviderMode, SimulationOutcome, Transacti
 import { BridgeError, formatCents, formatMicros, MICROS_PER_CENT, parseAmount } from "./money.ts";
 import { getWalletProvider, SEPOLIA_CHAIN_ID, simulatedWalletProvider } from "../wallet/wallet-provider.ts";
 import type { PersistedOperation, SubmitResult, WalletProvider } from "../wallet/wallet-provider.ts";
+import type { ReservationState } from "./reservation-types.ts";
 
 // Data sentinela: mantém a transferência fora do filtro de observação enquanto submit() está em curso
 // ou enquanto aguarda a assinatura do usuário.
@@ -27,6 +30,7 @@ const DURABLE_PENDING_PREFIX = "durable_";
 type Row = Record<string, string | bigint | null>;
 
 export interface LedgerOptions {
+  reservationKeys?: ReservationKeys;
   /** App ID público do Privy exposto no estado (nunca o segredo). */
   privyAppId?: string | null;
   /** Depois deste prazo, um envio sem recibo continua em observação com status unknown. */
@@ -95,6 +99,7 @@ function minutes(ms: number): string {
 
 export class Ledger {
   db: DatabaseSync;
+  readonly reservations: ReservationEvidenceStore;
   private readonly provider: WalletProvider;
   private readonly privyAppId: string | null;
   private readonly observationTimeoutMs: number;
@@ -125,6 +130,7 @@ export class Ledger {
     this.signatureTimeoutMs = options.signatureTimeoutMs ?? DEFAULT_SIGNATURE_TIMEOUT_MS;
     if (filename !== ":memory:") mkdirSync(dirname(resolve(filename)), { recursive: true });
     this.db = new DatabaseSync(filename);
+    this.reservations = new ReservationEvidenceStore(this.db, options.reservationKeys ?? loadReservationKeys({}), provider.mode);
     this.db.exec(`
       PRAGMA foreign_keys = ON;
       PRAGMA journal_mode = WAL;
@@ -203,6 +209,7 @@ export class Ledger {
       .get() as { sql: string } | undefined;
     const upToDate = table?.sql.includes("'awaiting_user_signature'") && TRANSFER_COLUMN_NAMES.every((name) => columns.has(name));
     if (table && !upToDate) {
+      const evidence = this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='reservation_evidence'").get();
       const source = TRANSFER_COLUMN_NAMES.map((name) => (columns.has(name) ? name : "NULL")).join(", ");
       this.db.exec(`
         BEGIN IMMEDIATE;
@@ -211,10 +218,14 @@ export class Ledger {
         DROP INDEX IF EXISTS transfers_tx_hash_unique;
         DROP INDEX IF EXISTS transfers_direct_tx_hash_unique;
         DROP INDEX IF EXISTS transfers_open_due;
+        ${evidence ? "ALTER TABLE reservation_evidence RENAME TO reservation_evidence_legacy;" : ""}
         ALTER TABLE transfers RENAME TO transfers_legacy;
         CREATE TABLE transfers (${TRANSFERS_COLUMNS});
         INSERT INTO transfers(${TRANSFER_COLUMN_NAMES.join(", ")})
           SELECT ${source} FROM transfers_legacy;
+        ${evidence ? `CREATE TABLE reservation_evidence (${RESERVATION_EVIDENCE_COLUMNS});
+          INSERT INTO reservation_evidence SELECT transfer_id,capture,certificate FROM reservation_evidence_legacy;
+          DROP TABLE reservation_evidence_legacy;` : ""}
         DROP TABLE transfers_legacy;
         CREATE INDEX transfers_account_created ON transfers(account_id, created_at DESC);
         COMMIT;
@@ -415,6 +426,12 @@ export class Ledger {
       throw new BridgeError("INVALID_OUTCOME", "Escolha um cenário simulado válido.");
     }
     const amount = parseAmount(input.amount);
+    const replay = this.statement("SELECT * FROM transfers WHERE account_id = ? AND idempotency_key = ?").get(accountId, key) as Row | undefined;
+    if (replay) {
+      if (replay.direction !== direction || BigInt(replay.amount_cents!) !== amount.cents || replay.outcome !== outcome) throw new BridgeError("IDEMPOTENCY_CONFLICT", "Esta chave já foi usada para outra transferência.", 409);
+      return this.state(accountId);
+    }
+    this.reservations.assertCanCapture();
     await this.provider.initialize?.();
     const reserved = this.atomic(() => {
       const account = this.account(accountId);
@@ -446,6 +463,11 @@ export class Ledger {
       }
       const route = this.provider.route(direction, String(account.wallet_address), amount.cents);
       const transferId = randomUUID();
+      const before = reservationState(account);
+      const sourceIndex = direction === "mb_to_wallet" ? 0 : 2;
+      const afterBucket = (index: 0 | 1 | 2 | 3) => (BigInt(before.buckets[index]) + (index === sourceIndex ? -amount.cents : index === sourceIndex + 1 ? amount.cents : 0n)).toString();
+      const after: ReservationState = { buckets: [afterBucket(0), afterBucket(1), afterBucket(2), afterBucket(3)], remainders: before.remainders };
+      const capture = this.reservations.capture(["mbwb.reservation.context.v1", this.reservations.ledgerId, accountId, transferId, this.mode, "11155111", String(account.wallet_address).toLowerCase(), route.token?.toLowerCase() ?? null, route.from?.toLowerCase() ?? null, route.to?.toLowerCase() ?? null, amount.cents.toString(), (amount.cents * MICROS_PER_CENT).toString(), direction === "mb_to_wallet" ? 0 : 1, String(now), String(account.initial_micros)], before, after);
       this.statement(`UPDATE accounts SET ${source} = ${source} - ?, ${reservedColumn} = ${reservedColumn} + ? WHERE id = ?`)
         .run(amount.cents, amount.cents, accountId);
       this.statement(`INSERT INTO transfers(id, account_id, direction, amount_cents, status, outcome, simulation_id, created_at, settles_at, idempotency_key,
@@ -453,6 +475,8 @@ export class Ledger {
         VALUES (?, ?, ?, ?, 'processing', ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
         .run(transferId, accountId, direction, amount.cents, outcome, `${this.mode === "privy" ? DURABLE_PENDING_PREFIX : "pending_"}${transferId}`, BigInt(now), PENDING_SETTLES_AT, key,
           account.wallet_address, route.from, route.to, route.amountUnits);
+      this.reservations.insert(capture);
+      if (JSON.stringify(reservationState(this.account(accountId))) !== JSON.stringify(after)) throw new BridgeError("RESERVATION_CHANGED", "O estado da reserva divergiu da captura.", 409);
       return { transferId, source, reservedColumn };
     });
 
@@ -796,8 +820,9 @@ function positiveInt(value: string | undefined, fallback: number): number {
 }
 
 /** Lê os parâmetros de reconciliação do ambiente (valores inválidos caem no padrão). */
-export function ledgerOptionsFromEnv(mode: ProviderMode, env: NodeJS.ProcessEnv = process.env): LedgerOptions {
+export function ledgerOptionsFromEnv(mode: ProviderMode, env: Readonly<Record<string, string | undefined>> = process.env): LedgerOptions {
   return {
+    reservationKeys: loadReservationKeys(env),
     privyAppId: mode === "privy" ? env.PRIVY_APP_ID?.trim() || null : null,
     observationTimeoutMs: positiveInt(env.POC_OBSERVATION_TIMEOUT_MS, DEFAULT_OBSERVATION_TIMEOUT_MS),
     signatureTimeoutMs: positiveInt(env.POC_SIGNATURE_TIMEOUT_MS, DEFAULT_SIGNATURE_TIMEOUT_MS),

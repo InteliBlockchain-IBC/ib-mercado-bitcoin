@@ -1,3 +1,4 @@
+import { syntheticLedger } from "../helpers/synthetic-ledger.ts";
 import { test, onTestFinished } from "vitest";
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync, existsSync } from "node:fs";
@@ -11,7 +12,7 @@ import { captureLedgerSnapshot } from "../../src/lib/domain/private-snapshot-rea
 function fixture() {
   const dir = mkdtempSync(join(tmpdir(), "mb-snapshot-read-"));
   const path = join(dir, "synthetic.sqlite");
-  const ledger = new Ledger(path);
+  const ledger = syntheticLedger(path);
   onTestFinished(() => { ledger.close(); rmSync(dir, { recursive: true, force: true }); });
   ledger.requestCode("read-only@example.com", 1_000);
   const login = ledger.login("read-only@example.com", "123456", 1_000);

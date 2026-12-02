@@ -1,3 +1,4 @@
+import { syntheticLedger } from "../../../tests/helpers/synthetic-ledger.ts";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { Ledger } from "../../../src/lib/domain/ledger.ts";
@@ -12,7 +13,7 @@ function post(path, token, body = {}) {
 }
 
 test("a jornada web prova a conta aberta, verifica em outro processo e recusa um byte alterado", { timeout: 120_000 }, async () => {
-  const ledger = new Ledger(":memory:");
+  const ledger = syntheticLedger(":memory:");
   try {
     ledger.requestCode("web-proof@example.test");
     const { token } = ledger.login("web-proof@example.test", "123456");

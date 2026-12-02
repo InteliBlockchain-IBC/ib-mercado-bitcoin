@@ -1,3 +1,4 @@
+import { syntheticLedger } from "../helpers/synthetic-ledger.ts";
 import { test, vi, afterEach, onTestFinished } from "vitest";
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -33,7 +34,7 @@ function fakeProvider(userOpHash: string | null): WalletProvider & { submitted: 
     activate(accountId: string) {
       return `0x${accountId.replace(/[^a-f0-9]/g, "").padEnd(40, "0").slice(0, 40)}`;
     },
-    route: () => ({ from: null, to: null, amountUnits: null }),
+    route: () => ({ token: null, from: null, to: null, amountUnits: null }),
     submit(_operation, now) {
       this.submitted += 1;
       counter += 1;
@@ -53,7 +54,7 @@ function fakeProvider(userOpHash: string | null): WalletProvider & { submitted: 
 }
 
 async function fixture(provider?: WalletProvider) {
-  const ledger = provider ? new Ledger(":memory:", provider) : new Ledger(":memory:");
+  const ledger = provider ? syntheticLedger(":memory:", provider) : syntheticLedger(":memory:");
   onTestFinished(() => ledger.close());
   ledger.requestCode("equipe@example.com", 1_000);
   const { token } = ledger.login("equipe@example.com", "123456", 1_000);
@@ -93,7 +94,7 @@ test("submit simulado agenda liquidação em 2s sem hash nem UserOperation", () 
   assert.equal(submitted.userOpHash, null);
   assert.equal(submitted.settlesAt, 12_000);
   assert.match(submitted.simulationId, /^sim_/);
-  assert.deepEqual(provider.route(), { from: null, to: null, amountUnits: null });
+  assert.deepEqual(provider.route(), { token: null, from: null, to: null, amountUnits: null });
   assert.equal(provider.signatureRequest(), null);
 });
 
@@ -117,7 +118,7 @@ test("getWalletProvider usa o simulado por padrão e com WALLET_PROVIDER=simulat
 });
 
 test("tabela transfers possui as colunas da PoC e índice único parcial de tx_hash", () => {
-  const ledger = new Ledger(":memory:");
+  const ledger = syntheticLedger(":memory:");
   onTestFinished(() => ledger.close());
   const columns = transfersColumns(ledger.db);
   for (const name of ["user_op_hash", "tx_hash", "wallet_address", "from_address", "to_address", "amount_units", "submitted_at"]) {
@@ -156,7 +157,7 @@ for (const legacyStatusCheck of ["", "CHECK(status IN ('processing', 'unknown', 
           VALUES ('legacy-tx', 'legacy-account', 'mb_to_wallet', 100, 'processing', 'confirmed', 'sim_legacy', 1000, 3000, 'legacy-0001');
       `);
       legacy.close();
-      const ledger = new Ledger(path);
+      const ledger = syntheticLedger(path);
       try {
         assert.ok(transfersColumns(ledger.db).some((c) => c.name === "tx_hash"));
         assert.ok((ledger.db.prepare("PRAGMA table_info(accounts)").all() as Array<{ name: string }>).some((c) => c.name === "owner_address"), "accounts ganha owner_address");
@@ -175,7 +176,7 @@ for (const legacyStatusCheck of ["", "CHECK(status IN ('processing', 'unknown', 
         ledger.close();
       }
       // Reabrir um banco já migrado não reconstrói nem perde dados.
-      const reopened = new Ledger(path);
+      const reopened = syntheticLedger(path);
       try {
         assert.equal(reopened.state("legacy-account").transactions[0].status, "confirmed");
       } finally {
