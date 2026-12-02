@@ -1,11 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, rmSync, copyFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, rmSync, copyFileSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { spawnSync } from 'node:child_process';
 import { readPinnedCircuit, readVerificationKey, readParameterManifest, ROOT, manifest } from '../lib/artifacts.mjs';
 import { sha256 } from '../../private-ledger-snapshot/lib/runtime.mjs';
+
+const nativeCompilerAvailable = process.platform === 'linux' && process.arch === 'x64'
+  && existsSync(join(ROOT, '../private-ledger-snapshot/.tools/nargo'));
 
 function text(path) { return readFileSync(path, 'utf8'); }
 
@@ -48,18 +51,18 @@ test('source, ABI, bytecode, VK and parameter manifest mutations are individuall
     writeFileSync(params, text(join(ROOT, 'release/parameters.json')).replace('Wasm', 'NativeUnixSocket'));
     assert.throws(() => readParameterManifest(params), /UNTRUSTED_RESERVATION_PARAMETERS/);
     // A checkout with CRLF is the same pinned text release.
-    writeFileSync(artifact, original.replace(/\n/g, '\r\n'));
-    writeFileSync(join(source, 'Nargo.toml'), text(join(source, 'Nargo.toml')).replace(/\n/g, '\r\n'));
-    writeFileSync(join(source, 'src/main.nr'), text(join(source, 'src/main.nr')).replace(/\n/g, '\r\n'));
+    writeFileSync(artifact, original.replace(/\r?\n/g, '\r\n'));
+    writeFileSync(join(source, 'Nargo.toml'), text(join(source, 'Nargo.toml')).replace(/\r?\n/g, '\r\n'));
+    writeFileSync(join(source, 'src/main.nr'), text(join(source, 'src/main.nr')).replace(/\r?\n/g, '\r\n'));
     assert.deepEqual(readPinnedCircuit(artifact, source), readPinnedCircuit());
-    writeFileSync(key, text(join(ROOT, 'release/verification-key.json')).replace(/\n/g, '\r\n'));
-    writeFileSync(params, text(join(ROOT, 'release/parameters.json')).replace(/\n/g, '\r\n'));
+    writeFileSync(key, text(join(ROOT, 'release/verification-key.json')).replace(/\r?\n/g, '\r\n'));
+    writeFileSync(params, text(join(ROOT, 'release/parameters.json')).replace(/\r?\n/g, '\r\n'));
     assert.deepEqual(readVerificationKey(key), readVerificationKey());
     assert.deepEqual(readParameterManifest(params), readParameterManifest());
   } finally { rmSync(temporary, { recursive: true }); }
 });
 
-test('setup rebuild recompiles the pinned source and derives the same evm ZK verification key', { timeout: 60000 }, () => {
+test('setup rebuild recompiles the pinned source and derives the same evm ZK verification key', { timeout: 60000, skip: !nativeCompilerAvailable && 'optional pinned Linux x64 compiler absent; portable setup and proofs still run' }, () => {
   const result = spawnSync(process.execPath, [join(ROOT, 'scripts/setup.mjs'), '--rebuild'], { encoding: 'utf8', timeout: 60000, maxBuffer: 1024 * 1024 });
   assert.equal(result.status, 0, result.stderr + result.stdout);
   assert.match(result.stdout, /16 tests passed/);

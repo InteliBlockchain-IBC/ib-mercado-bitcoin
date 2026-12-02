@@ -23,14 +23,15 @@
     "zk:export": "node experiments/private-ledger-snapshot/scripts/cli.mjs export",
     "zk:prove": "node experiments/private-ledger-snapshot/scripts/cli.mjs prove",
     "zk:verify": "node experiments/private-ledger-snapshot/scripts/cli.mjs verify",
-    "zk:test": "node --test --test-concurrency=1 experiments/private-ledger-snapshot/tests/*.test.mjs",
+    "zk:test": "node scripts/dev/run-node-tests.mjs experiments/private-ledger-snapshot/tests",
     "reservation:key": "node scripts/security/reservation-key.mjs",
     "zk:reservation:prepare": "npm ci --prefix experiments/private-ledger-snapshot --ignore-scripts --no-audit --no-fund && node experiments/private-reservation/scripts/prepare.mjs --cache experiments/private-reservation/.parameters",
     "zk:reservation:setup": "node experiments/private-reservation/scripts/setup.mjs",
     "zk:reservation:rebuild": "node experiments/private-reservation/scripts/setup.mjs --rebuild",
-    "zk:reservation:test": "node --test --test-concurrency=1 experiments/private-reservation/tests/*.test.mjs",
+    "zk:reservation:test": "node scripts/dev/run-node-tests.mjs experiments/private-reservation/tests",
     "zk:reservation:verify": "node experiments/private-reservation/scripts/cli.mjs verify",
-    "postinstall": "node scripts/security/appkit-zod4-compat.mjs"
+    "postinstall": "node scripts/security/appkit-zod4-compat.mjs",
+    "test:portable": "node scripts/dev/run-node-tests.mjs scripts/dev/tests"
   },
   "engines": {
     "node": ">=24.0.0"

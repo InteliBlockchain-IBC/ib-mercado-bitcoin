@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync, readFileSync, writeFileSync, readdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { spawnSync } from 'node:child_process';
 import { generateKeyPairSync } from 'node:crypto';
 import { downloadPublicParameters, readPublicParameters } from '../../private-ledger-snapshot/lib/runtime.mjs';
@@ -76,12 +77,12 @@ globalThis.fetch = async url => {
 };`;
   try {
     writeFileSync(hook, source);
-    const result = spawnSync(process.execPath, ['--import', hook, prepare, '--cache', cache], { encoding: 'utf8', timeout: 60000 });
+    const result = spawnSync(process.execPath, ['--import', pathToFileURL(hook).href, prepare, '--cache', cache], { encoding: 'utf8', timeout: 60000 });
     assert.equal(result.status, 0, result.stderr);
     assert.deepEqual(readdirSync(cache).sort(), ['bn254_g1.dat','bn254_g2.dat','grumpkin_g1.flat.dat','manifest.json']);
-    assert.deepEqual(readFileSync(join(cache, 'manifest.json')), readFileSync(join(ROOT, 'release/parameters.json')));
+    assert.equal(readFileSync(join(cache, 'manifest.json'), 'utf8'), readFileSync(join(ROOT, 'release/parameters.json'), 'utf8').replace(/\r\n/g, '\n'));
     readPublicParameters(cache, readParameterManifest());
-    const bad = spawnSync(process.execPath, ['--import', hook, prepare, '--cache', rejected], { encoding: 'utf8', timeout: 60000, env: { ...process.env, TEST_BAD_PARAMETER: '1' } });
+    const bad = spawnSync(process.execPath, ['--import', pathToFileURL(hook).href, prepare, '--cache', rejected], { encoding: 'utf8', timeout: 60000, env: { ...process.env, TEST_BAD_PARAMETER: '1' } });
     assert.equal(bad.status, 2);
     assert.match(bad.stderr, /UNTRUSTED_PUBLIC_PARAMETERS/);
     assert.deepEqual(readdirSync(rejected), []);

@@ -72,7 +72,7 @@ test('portable verifier works from a minimal public-only CRLF distribution in a 
   for (const folder of ['lib', 'scripts', 'release']) cpSync(join(ROOT, folder), join(portable, 'experiments/private-reservation', folder), { recursive: true });
   for (const path of ['circuit/Nargo.toml', 'circuit/src/main.nr', 'release/circuit.json', 'release/verification-key.json', 'release/parameters.json']) {
     const destination = join(portable, 'experiments/private-reservation', path);
-    writeFileSync(destination, readFileSync(destination, 'utf8').replace(/\n/g, '\r\n'));
+    writeFileSync(destination, readFileSync(destination, 'utf8').replace(/\r?\n/g, '\r\n'));
   }
   // Reuse only the already-installed, lock-pinned SDK; no server modules or DB.
   symlinkSync(resolve(ROOT, '../private-ledger-snapshot/node_modules'), join(portable, 'experiments/private-ledger-snapshot/node_modules'), 'junction');

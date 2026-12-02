@@ -1,0 +1,168 @@
+name: PoC validation
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+      - plan/poc-security-evolution
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || github.ref != 'refs/heads/main' }}
+
+env:
+  NEXT_TELEMETRY_DISABLED: '1'
+
+jobs:
+  quality:
+    name: Tests (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2025]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '26.13.1'
+          cache: npm
+          cache-dependency-path: package-lock.json
+      - name: Install application dependencies and compatibility postinstall
+        run: npm ci --no-audit --no-fund
+      - name: Typecheck
+        run: npm run typecheck
+      - name: Full isolated Vitest suite
+        run: npm test
+      - name: Native portable runner, CRLF and file paths with spaces
+        run: npm run test:portable
+
+  build:
+    name: Build (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2025]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '26.13.1'
+          cache: npm
+          cache-dependency-path: package-lock.json
+      - run: npm ci --no-audit --no-fund
+      - run: npm run build
+
+  coverage:
+    name: Reservation coverage (80 percent each metric)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '26.13.1'
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            experiments/private-ledger-snapshot/package-lock.json
+      - run: npm ci --no-audit --no-fund
+      - name: Restore only pinned public CRS
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: experiments/private-reservation/.parameters
+          key: public-crs-v1-${{ runner.os }}-${{ hashFiles('experiments/private-ledger-snapshot/package-lock.json', 'experiments/private-reservation/manifest.json', 'experiments/private-reservation/release/parameters.json', 'experiments/private-ledger-snapshot/lib/runtime.mjs') }}
+      - name: Prepare and authenticate public parameters, including cache hits
+        run: npm run zk:reservation:prepare
+      - name: Validate portable snapshot artifact and verification key
+        run: npm run zk:setup
+      - name: Validate portable reservation artifact and verification key
+        run: npm run zk:reservation:setup
+      - name: Enforce lines, statements, branches and functions coverage
+        run: npm run test:coverage:reservation
+
+  snapshot:
+    name: Real snapshot proofs (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2025]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '26.13.1'
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            experiments/private-ledger-snapshot/package-lock.json
+      - run: npm ci --no-audit --no-fund
+      - name: Validate portable snapshot artifact and verification key
+        run: npm run zk:setup
+      - name: Generate and verify real snapshot proofs
+        run: npm run zk:test
+
+  reservation:
+    name: Real reservation proofs (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2025]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '26.13.1'
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            experiments/private-ledger-snapshot/package-lock.json
+      - run: npm ci --no-audit --no-fund
+      - name: Restore only pinned public CRS
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: experiments/private-reservation/.parameters
+          key: public-crs-v1-${{ runner.os }}-${{ hashFiles('experiments/private-ledger-snapshot/package-lock.json', 'experiments/private-reservation/manifest.json', 'experiments/private-reservation/release/parameters.json', 'experiments/private-ledger-snapshot/lib/runtime.mjs') }}
+      - name: Prepare and authenticate public parameters, including cache hits
+        run: npm run zk:reservation:prepare
+      - name: Validate portable reservation artifact and verification key
+        run: npm run zk:reservation:setup
+      - name: Generate and verify real reservation proofs and public-only CRLF distribution
+        run: npm run zk:reservation:test
+
+  audit:
+    name: Production dependency audit
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '26.13.1'
+          cache: npm
+          cache-dependency-path: package-lock.json
+      - run: npm ci --no-audit --no-fund
+      - run: npm audit --omit=dev --audit-level=high
