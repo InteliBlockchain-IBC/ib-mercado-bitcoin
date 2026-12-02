@@ -1,0 +1,308 @@
+import { test, onTestFinished, vi } from "vitest";
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
+import { DatabaseSync } from "node:sqlite";
+import { encodeFunctionData, parseAbi } from "viem";
+import { encodeTransferCall, parseSignedUserOperation } from "../../src/lib/chain/index.ts";
+import type { ExpectedTransfer, ReceiptReader, UserOperationReceiptLike, VerificationResult } from "../../src/lib/chain/index.ts";
+import { Ledger } from "../../src/lib/domain/ledger.ts";
+import { PrivyWalletProvider } from "../../src/lib/wallet/privy-wallet-provider.ts";
+import type { PersistedOperation } from "../../src/lib/wallet/wallet-provider.ts";
+import { POST } from "../../src/app/api/[...path]/route.ts";
+import { syntheticLedger, syntheticReservationKeys } from "../helpers/synthetic-ledger.ts";
+
+type Hex = `0x${string}`;
+const TOKEN = `0x${"11".repeat(20)}` as const;
+const OTHER = `0x${"22".repeat(20)}` as const;
+const USER = `0x${"33".repeat(20)}` as const;
+const OWNER = `0x${"44".repeat(20)}` as const;
+const TREASURY = `0x${"55".repeat(20)}` as const;
+const TX = `0x${"66".repeat(32)}` as const;
+const CANDIDATE = `0x${"77".repeat(32)}` as const;
+const FALSE = `0x${"88".repeat(32)}` as const;
+const NOW = 1_700_000_000_000;
+
+function rawOperation(token: Hex = TOKEN) {
+  return {
+    sender: USER, nonce: "0x0", initCode: "0x", signature: "0x1234", paymasterAndData: "0x",
+    callGasLimit: "0x1", verificationGasLimit: "0x1", preVerificationGas: "0x1", maxFeePerGas: "0x1", maxPriorityFeePerGas: "0x1",
+    callData: encodeFunctionData({ abi: parseAbi(["function execute(address target,uint256 value,bytes data)"]), functionName: "execute", args: [token, 0n, encodeTransferCall(TREASURY, 1_000_000n)] }),
+  };
+}
+function receipt(hash: Hex): UserOperationReceiptLike {
+  return { userOpHash: FALSE, sender: USER, entryPoint: OWNER, success: true, logs: [], receipt: { transactionHash: hash, blockNumber: 1n } };
+}
+function httpFixture(ledger: Ledger, session: string, now: number) {
+  const globals = globalThis as typeof globalThis & { mbBridgeLedger?: Ledger };
+  const previous = globals.mbBridgeLedger;
+  globals.mbBridgeLedger = ledger;
+  vi.spyOn(Date, "now").mockReturnValue(now);
+  vi.stubEnv("ALCHEMY_RPC_URL", "https://primary.example.test/rpc");
+  vi.stubEnv("CONFIRMATION_RPC_URL", "https://secondary.example.test/rpc");
+  vi.stubEnv("PIMLICO_API_KEY", "synthetic-test-key");
+  onTestFinished(() => { globals.mbBridgeLedger = previous; vi.restoreAllMocks(); vi.unstubAllEnvs(); });
+  return (id: string, suffix: "rpc" | "submission", body: unknown) => POST(new Request(`http://localhost/api/transfers/${id}/${suffix}`, {
+    method: "POST", headers: { origin: "http://localhost", "content-type": "application/json", cookie: `mb_demo_session=${session}` }, body: JSON.stringify(body),
+  }));
+}
+function fixture() {
+  const dir = mkdtempSync(join(tmpdir(), "recovery-synthetic-"));
+  const path = join(dir, "ledger.sqlite");
+  const publicClient = {} as ReceiptReader, confirmationClient = {} as ReceiptReader;
+  const verify = vi.fn(async (_readers: unknown, expected: ExpectedTransfer): Promise<VerificationResult> => expected.txHash === TX ? { status: "confirmed", blockNumber: 1n } : { status: "pending" });
+  const getReceipt = vi.fn(async (): Promise<UserOperationReceiptLike | null> => null);
+  const broadcast = vi.fn(async (_operation: PersistedOperation, _payload: string) => {});
+  const prepareTransfer = vi.fn(async (_to: Hex, _units: bigint, _token?: Hex) => ({ txHash: TX }));
+  const provider = (token: Hex = TOKEN) => new PrivyWalletProvider({ token, treasury: { address: TREASURY, prepareTransfer }, publicClient, confirmationClient, userOperations: { getUserOperationReceipt: getReceipt }, broadcast, verify });
+  let ledger = syntheticLedger(path, provider());
+  const opened = [ledger];
+  onTestFinished(() => { for (const item of opened) { try { item.close(); } catch { /* closed by restart */ } } rmSync(dir, { recursive: true, force: true }); });
+  ledger.requestCode("recovery@example.test", NOW);
+  const login = ledger.login("recovery@example.test", "123456", NOW);
+  const id = ledger.accountForSession(login.token, NOW)!;
+  ledger.linkWallet(id, USER, OWNER);
+  const reopen = (token: Hex = TOKEN, publicOnly = false) => {
+    ledger.close();
+    ledger = new Ledger(path, provider(token), { reservationKeys: publicOnly ? { publicKey: syntheticReservationKeys.publicKey, keyId: syntheticReservationKeys.keyId, sign: null } : syntheticReservationKeys });
+    opened.push(ledger);
+    return ledger;
+  };
+  const awaiting = async () => {
+    await ledger.transfer(id, { direction: "mb_to_wallet", amount: "10" }, "seed-recovery", NOW + 100);
+    await ledger.advance(id, NOW + 200);
+    return (await ledger.transfer(id, { direction: "wallet_to_mb", amount: "1" }, "return-recovery", NOW + 300)).transactions[0];
+  };
+  const queued = async () => {
+    const tx = await awaiting();
+    const signed = parseSignedUserOperation(rawOperation(), tx.signatureRequest);
+    ledger.submitUserOperation(id, tx.id, signed.hash, NOW + 400, signed.payload);
+    return { tx, signed };
+  };
+  return { get ledger() { return ledger; }, id, session: login.token, provider, publicClient, confirmationClient, verify, getReceipt, broadcast, prepareTransfer, reopen, awaiting, queued, path, opened };
+}
+
+test.each([false, true])("wrong-provider open rolls back simulated pending state and migration DDL (legacy schema=%s)", async legacySchema => {
+  const dir = mkdtempSync(join(tmpdir(), "mode-reopen-synthetic-"));
+  const path = join(dir, "ledger.sqlite");
+  const opened: Ledger[] = [];
+  onTestFinished(() => { for (const ledger of opened) { try { ledger.close(); } catch { /* restarted */ } } rmSync(dir, { recursive: true, force: true }); });
+  const first = syntheticLedger(path); opened.push(first);
+  first.requestCode("mode-reopen@example.test", NOW);
+  const { token } = first.login("mode-reopen@example.test", "123456", NOW);
+  const accountId = first.accountForSession(token, NOW)!;
+  await first.activateWallet(accountId);
+  const before = await first.transfer(accountId, { direction: "mb_to_wallet", amount: "1" }, "mode-reopen-key", NOW + 100);
+  if (legacySchema) first.db.exec("DROP TABLE ledger_mode; ALTER TABLE accounts DROP COLUMN owner_address; ALTER TABLE transfers DROP COLUMN token_address;");
+  const transfers = first.db.prepare("SELECT * FROM transfers").all();
+  const accounts = first.db.prepare("SELECT * FROM accounts").all();
+  const schema = first.db.prepare("SELECT name,sql FROM sqlite_master WHERE type='table' ORDER BY name").all();
+  first.close();
+  const privy = new PrivyWalletProvider(() => { throw new Error("Provider configuration must not be loaded during mode validation"); });
+  assert.throws(() => new Ledger(path, privy, { reservationKeys: syntheticReservationKeys }), (error: unknown) => error instanceof Error && "code" in error && error.code === "LEDGER_MODE_MISMATCH");
+  const persisted = new DatabaseSync(path);
+  try {
+    assert.deepEqual(persisted.prepare("SELECT * FROM transfers").all(), transfers);
+    assert.deepEqual(persisted.prepare("SELECT * FROM accounts").all(), accounts);
+    assert.deepEqual(persisted.prepare("SELECT name,sql FROM sqlite_master WHERE type='table' ORDER BY name").all(), schema, "failed mode validation must roll back schema changes too");
+  } finally { persisted.close(); }
+  const reopened = new Ledger(path, undefined, { reservationKeys: syntheticReservationKeys }); opened.push(reopened);
+  assert.deepEqual(reopened.state(accountId), before);
+  assert.equal(await reopened.reconcileAll(NOW + 3_000), 1);
+  assert.equal(reopened.state(accountId).transactions[0].status, "confirmed");
+  assert.equal(reopened.state(accountId).balances.walletAvailable, "1.00");
+  assert.equal(reopened.state(accountId).balances.custodialReserved, "0.00");
+  assert.equal(reopened.state(accountId).reconciliation.balanced, true);
+});
+
+test("historical token survives restart through signing, validation, treasury and dual readers", async () => {
+  const f = fixture();
+  const back = await f.awaiting();
+  assert.deepEqual(f.prepareTransfer.mock.calls[0], [USER, 10_000_000n, TOKEN]);
+  f.reopen(OTHER);
+  const request = f.ledger.state(f.id).transactions.find(t => t.id === back.id)!.signatureRequest!;
+  assert.equal(request.token.toLowerCase(), TOKEN);
+  assert.throws(() => parseSignedUserOperation(rawOperation(OTHER), request), /UserOperation/i);
+  const signed = parseSignedUserOperation(rawOperation(), request);
+  f.ledger.submitUserOperation(f.id, back.id, signed.hash, NOW + 400, signed.payload);
+  f.getReceipt.mockResolvedValue(receipt(CANDIDATE));
+  await f.ledger.advance(f.id, NOW + 500);
+  assert.equal(f.verify.mock.calls.at(-1)![1].token, TOKEN);
+  assert.deepEqual(f.verify.mock.calls.at(-1)![0], [f.publicClient, f.confirmationClient]);
+  assert.equal(f.broadcast.mock.calls[0][0].token, TOKEN);
+});
+
+test("signed HTTP submission validates historical token after public-only restart and rejects today's token", async () => {
+  const f = fixture(); const tx = await f.awaiting(); f.reopen(OTHER, true);
+  const post = httpFixture(f.ledger, f.session, NOW + 400);
+  const call = (token: Hex) => ({ jsonrpc: "2.0", id: 1, method: "eth_sendUserOperation", params: [rawOperation(token), "0x5ff137d4b0fdcd49dca30c7cf57e578a026d2789"] });
+  const wrong = await post(tx.id, "rpc", call(OTHER));
+  assert.equal((await wrong.json()).error.data.code, "INVALID_USER_OPERATION");
+  assert.equal(f.ledger.state(f.id).transactions[0].userOpHash, null);
+  const accepted = await post(tx.id, "rpc", call(TOKEN));
+  const signed = parseSignedUserOperation(rawOperation(), tx.signatureRequest);
+  assert.equal((await accepted.json()).result, signed.hash);
+  assert.equal(f.broadcast.mock.calls.length, 0, "HTTP durably queues before worker network effects");
+  await f.ledger.advance(f.id, NOW + 500);
+  assert.equal(f.broadcast.mock.calls[0][0].token, TOKEN);
+  assert.equal(f.ledger.state(f.id).balances.walletReserved, "1.00");
+});
+
+test("legacy hash-only binding explicitly refuses same-hash signed HTTP upgrade without resetting unknown budget", async () => {
+  const f = fixture(); const tx = await f.awaiting();
+  const signed = parseSignedUserOperation(rawOperation(), tx.signatureRequest);
+  f.ledger.db.prepare("UPDATE transfers SET simulation_id='legacy-hash-only' WHERE id=?").run(tx.id);
+  const post = httpFixture(f.ledger, f.session, NOW + 400);
+  const legacy = await post(tx.id, "submission", { userOpHash: signed.hash });
+  assert.equal(legacy.status, 200);
+  f.ledger.db.prepare("UPDATE transfers SET broadcast_attempts=2 WHERE id=?").run(tx.id);
+  const before = f.ledger.db.prepare("SELECT * FROM transfers WHERE id=?").get(tx.id);
+  const response = await post(tx.id, "rpc", { jsonrpc: "2.0", id: 1, method: "eth_sendUserOperation", params: [rawOperation(), "0x5ff137d4b0fdcd49dca30c7cf57e578a026d2789"] });
+  const result = await response.json();
+  assert.equal(result.error?.data.code, "LEGACY_SUBMISSION_REQUIRES_RECONCILIATION");
+  assert.ok(!("result" in result), "a signed payload must not be falsely acknowledged as durably accepted");
+  assert.deepEqual(f.ledger.db.prepare("SELECT * FROM transfers WHERE id=?").get(tx.id), before);
+  f.getReceipt.mockResolvedValue(receipt(CANDIDATE));
+  f.verify.mockResolvedValue({ status: "failed", reason: "UserOperation revertida pelo EntryPoint.", failureEvidence: "user_operation" });
+  await f.ledger.advance(f.id, NOW + 500);
+  assert.equal(f.ledger.state(f.id).transactions[0].status, "unknown");
+  assert.equal(f.ledger.state(f.id).balances.walletReserved, "1.00");
+  assert.equal(f.broadcast.mock.calls.length, 0);
+});
+
+test("same-hash signed HTTP replay preserves known lifetime budget before and after payload cleanup", async () => {
+  const f = fixture(); const { tx, signed } = await f.queued();
+  await f.ledger.advance(f.id, NOW + 500);
+  await f.ledger.advance(f.id, NOW + 4_500);
+  const post = httpFixture(f.ledger, f.session, NOW + 5_000);
+  const body = { jsonrpc: "2.0", id: 1, method: "eth_sendUserOperation", params: [rawOperation(), "0x5ff137d4b0fdcd49dca30c7cf57e578a026d2789"] };
+  const before = f.ledger.db.prepare("SELECT * FROM transfers WHERE id=?").get(tx.id);
+  assert.equal((await (await post(tx.id, "rpc", body)).json()).result, signed.hash);
+  assert.deepEqual(f.ledger.db.prepare("SELECT * FROM transfers WHERE id=?").get(tx.id), before);
+  await f.ledger.advance(f.id, NOW + 8_500);
+  const capped = f.ledger.db.prepare("SELECT * FROM transfers WHERE id=?").get(tx.id)!;
+  assert.equal(Number(capped.broadcast_attempts), 3);
+  assert.equal(capped.signed_payload, null);
+  assert.equal((await (await post(tx.id, "rpc", body)).json()).result, signed.hash);
+  assert.deepEqual(f.ledger.db.prepare("SELECT * FROM transfers WHERE id=?").get(tx.id), capped);
+  await f.ledger.advance(f.id, NOW + 2_000_000);
+  assert.equal(f.broadcast.mock.calls.length, 3);
+  assert.equal(f.ledger.state(f.id).balances.walletReserved, "1.00");
+});
+
+test("indeterminate historical token refuses even signed HTTP replays without releasing its reservation", async () => {
+  const f = fixture(); const { tx, signed } = await f.queued();
+  f.ledger.db.prepare("DELETE FROM reservation_evidence WHERE transfer_id=?").run(tx.id);
+  f.ledger.db.exec("ALTER TABLE transfers DROP COLUMN token_address"); f.reopen(OTHER, true);
+  const post = httpFixture(f.ledger, f.session, NOW + 500);
+  const response = await post(tx.id, "rpc", { jsonrpc: "2.0", id: 1, method: "eth_sendUserOperation", params: [rawOperation(), "0x5ff137d4b0fdcd49dca30c7cf57e578a026d2789"] });
+  assert.equal((await response.json()).error.data.code, "HISTORICAL_TOKEN_UNKNOWN");
+  assert.equal(f.ledger.state(f.id).transactions[0].userOpHash, signed.hash);
+  assert.equal(f.ledger.state(f.id).balances.walletReserved, "1.00");
+  assert.equal(f.broadcast.mock.calls.length, 0);
+});
+
+test.each(["missing", "tampered", "mismatch", "issuer"] as const)("legacy token recovery rejects unauthenticated capture (%s), including public-only restart", async kind => {
+  const f = fixture(); const { tx } = await f.queued();
+  if (kind === "missing") f.ledger.db.prepare("DELETE FROM reservation_evidence WHERE transfer_id=?").run(tx.id);
+  if (kind === "tampered") f.ledger.db.prepare("UPDATE reservation_evidence SET capture=replace(capture,?,?) WHERE transfer_id=?").run(TOKEN, OTHER, tx.id);
+  if (kind === "mismatch") f.ledger.db.prepare("UPDATE transfers SET to_address=? WHERE id=?").run(OTHER, tx.id);
+  if (kind === "issuer") f.ledger.db.prepare("UPDATE reservation_issuer SET key_id=?").run("0".repeat(64));
+  f.ledger.db.exec("ALTER TABLE transfers DROP COLUMN token_address");
+  f.reopen(OTHER, true);
+  const calls = f.verify.mock.calls.length;
+  await f.ledger.advance(f.id, NOW + 2_000_000);
+  const state = f.ledger.state(f.id), current = state.transactions.find(t => t.id === tx.id)!;
+  assert.equal(current.status, "unknown"); assert.match(current.failureReason!, /conciliação manual/i);
+  assert.equal(current.signatureRequest, null); assert.equal(current.settledAt, null);
+  assert.equal(f.broadcast.mock.calls.length, 0); assert.equal(f.verify.mock.calls.length, calls);
+  assert.equal(state.balances.walletReserved, "1.00");
+  assert.equal((await f.ledger.transfer(f.id, { direction: "wallet_to_mb", amount: "1" }, "return-recovery", NOW + 2_000_001)).balances.walletReserved, "1.00");
+});
+
+test("migration recovers token from trusted matching capture with public key only; certificate matching pins it", async () => {
+  const f = fixture(); const { tx } = await f.queued();
+  f.ledger.db.exec("ALTER TABLE transfers DROP COLUMN token_address"); f.reopen(OTHER, true);
+  assert.equal(f.ledger.db.prepare("SELECT token_address FROM transfers WHERE id=?").get(tx.id)!.token_address, TOKEN);
+  assert.equal(f.ledger.reservations.read(f.id, tx.id)!.capture.context[7], TOKEN);
+  f.ledger.db.prepare("UPDATE transfers SET token_address=? WHERE id=?").run(OTHER, tx.id);
+  assert.throws(() => f.ledger.reservations.read(f.id, tx.id), /captura/i);
+});
+
+test.each(["absent", "error"] as const)("migrated local candidate verifies without bundler history (%s) and stays private", async mode => {
+  const f = fixture(); const { tx } = await f.queued();
+  f.ledger.db.prepare("UPDATE transfers SET tx_hash=? WHERE id=?").run(CANDIDATE, tx.id); f.reopen();
+  if (mode === "error") f.getReceipt.mockRejectedValue(new Error(`bundler unavailable ${CANDIDATE}`));
+  await f.ledger.advance(f.id, NOW + 500);
+  assert.equal(f.ledger.state(f.id).transactions[0].txHash, null);
+  assert.ok(!JSON.stringify(f.ledger.state(f.id)).includes(CANDIDATE));
+  assert.equal(f.verify.mock.calls.at(-1)![1].txHash, CANDIDATE);
+  f.reopen(); f.verify.mockResolvedValue({ status: "confirmed", blockNumber: 1n });
+  await f.ledger.advance(f.id, NOW + 4_500);
+  assert.equal(f.ledger.state(f.id).transactions.find(t => t.id === tx.id)!.txHash, CANDIDATE);
+});
+
+test("false candidate can be replaced; incoherent verifier evidence never settles or leaks", async () => {
+  const f = fixture(); const { tx } = await f.queued();
+  f.ledger.db.prepare("UPDATE transfers SET tx_hash=? WHERE id=?").run(FALSE, tx.id); f.reopen();
+  f.getReceipt.mockResolvedValue(receipt(CANDIDATE));
+  f.verify.mockImplementation(async (_r, e) => e.txHash === TX ? { status: "confirmed", blockNumber: 1n } : { status: "failed", reason: `unrelated ${e.txHash}`, failureEvidence: "transaction" });
+  await f.ledger.advance(f.id, NOW + 500);
+  assert.equal(f.ledger.db.prepare("SELECT candidate_tx_hash FROM transfers WHERE id=?").get(tx.id)!.candidate_tx_hash, CANDIDATE);
+  assert.ok(!JSON.stringify(f.ledger.state(f.id)).includes(CANDIDATE));
+  assert.equal(f.ledger.state(f.id).balances.walletReserved, "1.00");
+  f.reopen(); f.getReceipt.mockResolvedValue(null); f.verify.mockResolvedValue({ status: "confirmed", blockNumber: 1n });
+  await f.ledger.advance(f.id, NOW + 4_500);
+  assert.equal(f.ledger.state(f.id).transactions.find(t => t.id === tx.id)!.txHash, CANDIDATE);
+});
+
+test.each(["absent", "unavailable"] as const)("ACK without receipt (%s) preserves lifetime budget across restarts without blocking sends", async receiptState => {
+  const f = fixture(); const { tx, signed } = await f.queued();
+  if (receiptState === "unavailable") f.getReceipt.mockRejectedValue(new Error("receipt unavailable"));
+  for (const [index, offset] of [500, 4_500, 8_500].entries()) {
+    await f.ledger.advance(f.id, NOW + offset);
+    const row = f.ledger.db.prepare("SELECT broadcast_attempts,signed_payload FROM transfers WHERE id=?").get(tx.id)!;
+    assert.equal(Number(row.broadcast_attempts), index + 1);
+    assert.equal(row.signed_payload, index === 2 ? null : signed.payload);
+    f.reopen();
+  }
+  assert.equal(f.broadcast.mock.calls.length, 3);
+  await f.ledger.advance(f.id, NOW + 2_000_000);
+  assert.equal(f.broadcast.mock.calls.length, 3);
+  assert.equal(f.ledger.state(f.id).transactions.find(t => t.id === tx.id)!.status, "unknown");
+  assert.equal(f.ledger.state(f.id).balances.walletReserved, "1.00");
+});
+
+test.each(["missing", "invalid", "invalid_known", "over_cap_known", "valid_without_provenance"] as const)("legacy counter %s never gains inferred retries", async kind => {
+  const f = fixture(); const { tx, signed } = await f.queued();
+  if (kind !== "invalid_known" && kind !== "over_cap_known") f.ledger.db.exec("ALTER TABLE transfers DROP COLUMN broadcast_budget_known");
+  if (kind === "missing") f.ledger.db.exec("ALTER TABLE transfers DROP COLUMN broadcast_attempts");
+  if (kind === "invalid" || kind === "invalid_known") f.ledger.db.prepare("UPDATE transfers SET broadcast_attempts=? WHERE id=?").run("invalid", tx.id);
+  if (kind === "over_cap_known") f.ledger.db.prepare("UPDATE transfers SET broadcast_attempts=4 WHERE id=?").run(tx.id);
+  f.reopen(); await f.ledger.advance(f.id, NOW + 500);
+  const row = f.ledger.db.prepare("SELECT broadcast_budget_known,signed_payload FROM transfers WHERE id=?").get(tx.id)!;
+  assert.equal(Number(row.broadcast_budget_known), 0); assert.equal(row.signed_payload, signed.payload);
+  assert.equal(f.broadcast.mock.calls.length, 0); assert.equal(f.ledger.state(f.id).balances.walletReserved, "1.00");
+  f.getReceipt.mockResolvedValue(receipt(CANDIDATE)); f.verify.mockResolvedValue({ status: "confirmed", blockNumber: 1n });
+  await f.ledger.advance(f.id, NOW + 4_500);
+  assert.equal(f.ledger.state(f.id).transactions.find(t => t.id === tx.id)!.status, "confirmed");
+});
+
+test("two SQLite instances and restart claim at most one broadcast per interval before external call", async () => {
+  const f = fixture(); const { tx } = await f.queued();
+  const other = new Ledger(f.path, f.provider(), { reservationKeys: syntheticReservationKeys }); f.opened.push(other);
+  const { promise, resolve: release } = Promise.withResolvers<void>();
+  f.broadcast.mockImplementationOnce(() => promise);
+  const first = f.ledger.reconcileAll(NOW + 500);
+  await vi.waitUntil(() => f.broadcast.mock.calls.length === 1, { interval: 1, timeout: 1_000 });
+  assert.equal(Number(other.db.prepare("SELECT broadcast_attempts FROM transfers WHERE id=?").get(tx.id)!.broadcast_attempts), 1);
+  await other.advance(f.id, NOW + 500);
+  f.reopen();
+  await f.ledger.advance(f.id, NOW + 500);
+  release(); await first;
+  assert.equal(f.broadcast.mock.calls.length, 1);
+  await Promise.all([f.ledger.advance(f.id, NOW + 4_500), other.advance(f.id, NOW + 4_500), f.ledger.reconcileAll(NOW + 4_500)]);
+  assert.equal(f.broadcast.mock.calls.length, 2);
+  assert.equal(Number(f.ledger.db.prepare("SELECT broadcast_attempts FROM transfers WHERE id=?").get(tx.id)!.broadcast_attempts), 2);
+});

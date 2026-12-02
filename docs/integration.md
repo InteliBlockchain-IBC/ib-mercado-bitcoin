@@ -1,6 +1,6 @@
 # Contrato de integração local
 
-A base usa a mesma origem para interface e API: `http://127.0.0.1:3000`. Os tipos públicos ficam em [`src/lib/domain/contracts.ts`](../src/lib/domain/contracts.ts). Todas as operações são fictícias e persistidas no SQLite local.
+A base usa a mesma origem para interface e API: `http://127.0.0.1:3000`. Os tipos públicos ficam em [`src/lib/domain/contracts.ts`](../src/lib/domain/contracts.ts). O ledger é custodial fictício e persistido em SQLite local; no modo Privy, transferências de Mock USDC acontecem na testnet.
 
 > **Modos:** `WALLET_PROVIDER=simulated` (padrão) mantém todo o contrato abaixo sem rede. `WALLET_PROVIDER=privy` ativa a PoC Sepolia descrita em [Modo Privy](#modo-privy--poc-sepolia): as rotas `/api/simulation/*` ficam desativadas e o resultado de cada operação é decidido somente pela verificação on-chain no servidor. Consulte o [roadmap](roadmap-poc-sepolia.md).
 
@@ -27,7 +27,7 @@ O login exige chamar `request-code` antes, para o mesmo e-mail. O desafio expira
 
 Direções: `mb_to_wallet` e `wallet_to_mb`. Resultado simulado opcional: `confirmed`, `failed` ou `timeout`; o padrão é confirmação. A liquidação é elegível aproximadamente dois segundos após criar a operação, conforme `settlesAt`, e ocorre na chamada explícita a `/api/simulation/advance`. Ler `/api/state` não liquida operações.
 
-`timeout` exercita expiração da observação e estorno. Ele termina com status `failed`, como uma falha, com o motivo correspondente. Não representa observação de uma blockchain.
+`timeout` exercita uma expiração fictícia com estorno e termina como `failed`. Não representa observação de blockchain: em Privy, timeout pós-envio retém a reserva.
 
 As rotas acima exigem sessão, exceto a leitura de estado anônimo e as rotas de autenticação. Envie corpos com `Content-Type: application/json`, com no máximo 4 KB. `Idempotency-Key` aceita de 8 a 128 caracteres em `[A-Za-z0-9._:-]`; reutilizar a chave com outro valor normalizado, direção ou resultado simulado devolve conflito `409`.
 
@@ -84,16 +84,16 @@ Trate códigos HTTP de erro antes de interpretar uma resposta como `BridgeState`
 
 ## Modo Privy — PoC Sepolia
 
-Ativado com `WALLET_PROVIDER=privy`. Exige no servidor `PRIVY_APP_ID`, `PRIVY_APP_SECRET`, `PIMLICO_API_KEY`, `ALCHEMY_RPC_URL`, `MOCK_USDC_ADDRESS`, `TREASURY_ADDRESS` e `TREASURY_PRIVATE_KEY`. A configuração Sepolia é lida de forma preguiçosa: sem ela, `GET /api/state` funciona e as operações on-chain respondem `503 MISSING_CONFIG` (a mensagem cita apenas nomes de variáveis). O modo simulado nunca lê essas variáveis.
+Ativado com `WALLET_PROVIDER=privy`. Exige no servidor `PRIVY_APP_ID`, `PRIVY_APP_SECRET`, `PIMLICO_API_KEY`, `ALCHEMY_RPC_URL`, `CONFIRMATION_RPC_URL`, `MOCK_USDC_ADDRESS`, `TREASURY_ADDRESS` e `TREASURY_PRIVATE_KEY`. Sem configuração, operações on-chain respondem `503 MISSING_CONFIG`, citando somente nomes das variáveis. O modo simulado não exige esses serviços.
 
-**Account abstraction (ERC-4337):** a EOA embedded do Privy é somente dona/assinante. O endereço operacional do usuário é uma **Coinbase Smart Account** (`toCoinbaseSmartAccount` do viem 2.57.x, `version: "1"`, **EntryPoint v0.6** `0x5FF137D4b0FDCD49DcA30c7CF57E578a026d2789`), derivada no servidor. Devoluções (`wallet_to_mb`) são UserOperations enviadas ao bundler Pimlico **sem paymaster**: a smart account paga o gas com ETH Sepolia próprio.
+**Account abstraction (ERC-4337):** a EOA embedded Privy é somente dona/assinante. O endereço operacional é a **Coinbase Smart Account** (`toCoinbaseSmartAccount` do viem 2.58.8, `version: "1"`, **EntryPoint v0.6** `0x5FF137D4b0FDCD49DcA30c7CF57E578a026d2789`), derivada no servidor. Sem paymaster: a smart account paga gas com ETH Sepolia.
 
 Parâmetros opcionais (milissegundos):
 
 | Variável | Padrão | Efeito |
 | --- | --- | --- |
 | `POC_OBSERVATION_TIMEOUT_MS` | `900000` (15 min) | Após o envio, `submitted`/`unknown` sem confirmação passa a ou permanece `unknown`, com a reserva mantida e a observação continuada; não há estorno por timeout. |
-| `POC_SIGNATURE_TIMEOUT_MS` | `600000` (10 min) | `awaiting_user_signature` sem `userOpHash` após esse tempo desde a criação vira `failed` com estorno ("Assinatura não recebida"). |
+| `POC_SIGNATURE_TIMEOUT_MS` | `600000` (10 min) | Só uma operação durável comprovadamente pré-envio, ainda aguardando assinatura não recebida no prazo, vira `failed` com estorno. Ausência de `userOpHash` não prova ausência de envio: legado ambíguo mantém reserva para reconciliação manual. |
 | `POC_RECONCILE_INTERVAL_MS` | `5000` | Intervalo do worker de reconciliação em segundo plano. |
 
 ### Estados
@@ -101,18 +101,18 @@ Parâmetros opcionais (milissegundos):
 | Status | Significado | Reserva |
 | --- | --- | --- |
 | `processing` | Modo simulado (ou envio da tesouraria ainda em curso no servidor). | Mantida |
-| `awaiting_user_signature` | `wallet_to_mb` aguardando o browser assinar a UserOperation e informar o `userOpHash`. Expõe `signatureRequest`. | Mantida |
-| `submitted` | Hash registrado e transmissão aceita; aguardando verificação independente. | Mantida |
-| `unknown` | Evidência insuficiente ou falha ao consultar RPC/bundler; a reserva exige reconciliação. | Mantida |
-| `confirmed` | Receipt, vínculo ERC-4337 quando aplicável e evento `Transfer` verificados no servidor. | Consumida, destino creditado |
-| `failed` | Falha terminal comprovada: revert da transação direta, `UserOperationEvent success=false` atribuído a uma reserva durável vinculada pelo payload assinado, expiração antes do envio ou erro de preparação. `failureReason` registra o motivo. | Devolvida à origem |
+| `awaiting_user_signature` | Aguarda o browser registrar a UserOperation assinada antes de qualquer envio. Expõe `signatureRequest`. | Mantida |
+| `submitted` | Evidência de envio persistida; ACK ou hash não é confirmação financeira. | Mantida |
+| `unknown` | Pós-envio inconclusivo, fontes divergentes/indisponíveis ou legado ambíguo; requer observação ou reconciliação manual. | Mantida |
+| `confirmed` | Dois RPCs concordam na evidência completa, bloco canônico `safe`, vínculo ERC-4337 e `Transfer` quando aplicáveis. | Consumida, destino creditado |
+| `failed` | Preparação falha comprovadamente pré-envio, assinatura não recebida no prazo em operação durável comprovadamente pré-envio ou falha on-chain atribuída finalizada nos dois RPCs. Legado ambíguo mantém reserva, mesmo sem hash. `failureReason` registra o motivo. | Devolvida à origem |
 
 ### Endpoints
 
 | Método e rota | Corpo JSON | Resultado |
 | --- | --- | --- |
-| `POST /api/wallet/link` | `{"privyAccessToken":"<token do SDK Privy>"}` | O servidor valida o token (`PrivyClient.verifyAuthToken`), obtém a EOA embedded (`linkedAccounts` com `type: "wallet"` e `walletClientType: "privy"`), **deriva a smart account** pela factory on-chain e grava ambas. Nenhum endereço do cliente é aceito. Erros: `INVALID_PRIVY_TOKEN` (400/401), `EMBEDDED_WALLET_NOT_FOUND` (409), `WALLET_ALREADY_LINKED` (409), `PENDING_TRANSACTION` (409), `SMART_ACCOUNT_UNAVAILABLE` (502), `MISSING_CONFIG` (503). No modo simulado: `409 PRIVY_DISABLED`. |
-| `POST /api/transfers` | `{"direction":"mb_to_wallet","amount":"12.50"}` | Igual ao modo simulado, mas `outcome` é recusado (`400 SIMULATION_DISABLED`) e exige wallet vinculada (`409 WALLET_INACTIVE`). `mb_to_wallet`: a tesouraria envia `MockUSDC.transfer(smartAccount, unidades)` e a operação volta `submitted` com `txHash`. `wallet_to_mb`: volta `awaiting_user_signature` com `signatureRequest`. |
+| `POST /api/wallet/link` | `{"privyAccessToken":"<token do SDK Privy>"}` | O servidor valida a identidade Privy, obtém a EOA embedded, deriva a smart account pela factory e grava ambas. Não aceita endereço do cliente. No simulado: `409 PRIVY_DISABLED`. |
+| `POST /api/transfers` | `{"direction":"mb_to_wallet","amount":"12.50"}` | Exige `Idempotency-Key` e wallet vinculada; recusa `outcome`. MB → wallet prepara e persiste a transação assinada antes do envio pelo worker. Wallet → MB retorna `awaiting_user_signature` com `signatureRequest`. |
 | `POST /api/transfers/{id}/rpc` | JSON-RPC `eth_sendUserOperation` | Valida e registra a operação assinada e devolve seu hash. O worker transmite e observa. |
 | `POST /api/transfers/{id}/submission` | `{"userOpHash":"0x…64 hex"}` | Recupera o hash de uma operação legada. Repetir um hash já associado é idempotente. |
 | `POST /api/rpc` | Request JSON-RPC 2.0 ou lote (até 20) | Proxy do browser para bundler/RPC; ver abaixo. |
@@ -157,7 +157,7 @@ Permite ao browser usar `http("/api/rpc")` como transporte do viem (public clien
   submittedAt: string | null,     // ISO, quando o hash foi registrado
   signatureRequest: {             // somente em awaiting_user_signature
     chainId: 11155111,
-    token: string,                // contrato Mock USDC (alvo da chamada)
+    token: string,                // contrato fixado na reserva, não a configuração atual
     to: string,                   // tesouraria (destino do transfer)
     amountUnits: string,
     smartAccount: string,         // sender esperado da UserOperation
@@ -189,14 +189,15 @@ A assinatura precisa chegar ao servidor antes de `POC_SIGNATURE_TIMEOUT_MS`. A s
 
 ### Observação, expiração e retomada
 
-- O servidor calcula o hash e persiste a UserOperation assinada pelo browser antes de transmitir. Rejeições/erros permitem no máximo três broadcasts desse payload `wallet_to_mb`; ao atingir o limite, o payload é removido, o estado fica `unknown` e a observação entra em cadência reduzida, sem estorno automático.
-- `mb_to_wallet`: `verifyTransfer` com `chainId` 11155111, contrato Mock USDC, origem (tesouraria), destino (smart account) e unidades persistidos na reserva.
-- `wallet_to_mb`: o bundler descobre o hash do bundle. O servidor decodifica e recodifica o calldata canônico de `handleOps` no EntryPoint v0.6 e exige uma operação cujo hash v0.6 calculado e `sender` correspondam ao vínculo esperado, além de um único `BeforeExecution` e do `UserOperationEvent` para esse vínculo. `success: true` exige exatamente um `Transfer` reservado no segmento para confirmar; `success: false` exato só estorna uma vez quando há reserva durável vinculada pelo fluxo de payload assinado. Linhas legadas vinculadas apenas por hash ficam `unknown`, com a reserva retida para conciliação manual, mesmo diante de uma falha AA autêntica; um `Transfer` positivo exato ainda pode liquidá-las. `handleAggregatedOps` permanece indeterminado.
-- Para ambos os sentidos, receipt e transação precisam identificar o hash solicitado e o mesmo bloco minerado; cada log deve pertencer a essa transação/bloco, ter `removed: false` e índices únicos estritamente crescentes. Status desconhecido, metadados incoerentes e eventos relevantes não canônicos mantêm a observação pendente. Um RPC malicioso que forneça evidência inteiramente coerente continua sendo um limite arquitetural de confiança.
-- Evento ausente/divergente, hash de bundle revertido sem o evento alvo ou erro de RPC/bundler mantém `submitted` ou `unknown` e a reserva; não persiste o hash do bundle como evidência.
+- O servidor persiste o payload AA e seu hash antes de transmitir. São **três tentativas totais vitalícias por payload**, com contador reivindicado atomicamente antes de cada envio; reinício e ACK não zeram orçamento nem removem bytes. Ao esgotar, remove os bytes e segue em `unknown`, só observando. Legado sem contador de proveniência conhecida não retransmite automaticamente; a tesouraria tem política separada.
+- O token é persistido na reserva (`token_address`) e usado em `signatureRequest`, validação HTTP, preparação, broadcast, observação e vínculo à captura assinada. Legado sem token recuperável por evidência autenticada correspondente exige reconciliação manual, sem liquidação, estorno ou envio automático.
+- `verifyTransfer([readerA, readerB], expected)` usa `ALCHEMY_RPC_URL` e `CONFIRMATION_RPC_URL`: ambos devem concordar exatamente na evidência normalizada, chain ID, transação, receipt, eventos, cabeça `safe` e bloco canônico do receipt, não posterior à cabeça acordada. Isso vale para confirmar **e** para falha on-chain atribuída. Qualquer divergência ou erro mantém `pending`; pode levar minutos, sem bypass.
+- As URLs exigem HTTPS e origens distintas. Essa checagem mínima não comprova independência: o operador seleciona provedores operacionalmente independentes. Conluio ou erro comum às fontes permanece um limite.
+- Em AA, `handleOps` canônico completo deve corresponder às operações e eventos ordenados do bundle; o alvo precisa ter hash/sender exatos e seu próprio segmento de execução. `success: true` exige o `Transfer` reservado; `success: false` só permite estorno de reserva durável atribuída pelo payload assinado. Legado só por hash não estorna automaticamente; confirmação positiva exige vínculo suficiente e token conhecido. `handleAggregatedOps` permanece indeterminado.
+- `candidate_tx_hash` é um localizador privado, persistido para observação mesmo sem histórico/serviço do bundler e substituível por novo candidato. Não integra projeção pública, API ou UI; `txHash` do bundle só é promovido em decisão terminal verificada. Revert genérico de bundle, ACK, receipt ausente ou evento divergente não confirmam nem estornam.
 - A liquidação é um único `UPDATE` protegido pelo status atual; o saldo só se move quando esse `UPDATE` altera exatamente uma linha. Observações simultâneas da mesma operação no mesmo processo são evitadas.
 - `user_op_hash` é único (índice parcial); `tx_hash` é único apenas para envios diretos da tesouraria, pois um bundle pode carregar várias UserOperations.
-- Sem recibo após `POC_OBSERVATION_TIMEOUT_MS`, o status fica `unknown` e o worker continua observando. Uma assinatura que não chega dentro de `POC_SIGNATURE_TIMEOUT_MS` estorna a reserva antes de qualquer envio.
+- Sem recibo após `POC_OBSERVATION_TIMEOUT_MS`, o status fica `unknown` e o worker continua observando. Assinatura não recebida dentro de `POC_SIGNATURE_TIMEOUT_MS` só permite estorno em operação durável comprovadamente pré-envio. Legado ambíguo, mesmo sem hash, permanece reservado para reconciliação manual.
 - `reconcileAll()` processa as pendências de todas as contas; no modo privy, um worker em segundo plano o executa no boot e a cada `POC_RECONCILE_INTERVAL_MS`, retomando operações persistidas antes de um reinício.
 - Mensagens de erro de RPC/bundler são reduzidas antes de persistir/expor; URLs (que podem conter chave de API) são omitidas.
 
@@ -214,3 +215,9 @@ A assinatura precisa chegar ao servidor antes de `POC_SIGNATURE_TIMEOUT_MS`. A s
 Operações sem recibo podem exigir [reconciliação manual](security.md#limitações-conhecidas-reconciliação-manual). A PoC usa uma única instância com SQLite.
 
 Os pontos de código são `src/lib/wallet/wallet-provider.ts` (contrato do provider e modo simulado), `src/lib/wallet/privy-wallet-provider.ts` (tesouraria, observação e vinculação Privy), `src/lib/chain/` (viem; `smart-account.ts` deriva a smart account e lê receipts de UserOperation), `src/lib/server/rpc-proxy.ts` (proxy JSON-RPC), `src/lib/domain/ledger.ts` (estados, reserva, liquidação, worker) e `src/app/api/[...path]/route.ts` (rotas).
+
+## Comprovante privado e integração do avaliador
+
+O comprovante não substitui `Transaction.status` nem prova liquidação. Registre a referência `expected` e o fingerprint no detalhe da operação antes de gerar o certificado; entregue a referência e a chave pública por canal previamente confiado. A [CLI independente](../README.md#comprovante-privado-da-reserva) verifica sem sessão, banco ou chave privada. Código 0 significa aceito; 1 significa inválido/divergente; 2 significa falha operacional, nunca aceitação.
+
+A garantia combina autenticidade da captura assinada, integridade pública, relação privada do circuito e vínculo ao contexto esperado. Não inclui solvência, reservas bancárias, passivos completos, liquidação/lastro on-chain, identidade econômica, honestidade pré-assinatura do servidor ou auditoria formal. Não reconstrua capturas ausentes a partir dos saldos atuais.

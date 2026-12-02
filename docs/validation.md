@@ -1,19 +1,22 @@
 # Validação
 
-Estado das verificações em 16/11/2026, no branch `feat/poc-sepolia-account-abstraction`, com Node.js 24 ou superior e Next.js 16.4.6. A validação anterior (12/11/2026) cobria apenas o modo simulado; esta substitui aquela e inclui a PoC Sepolia (modo `privy`).
+Este documento separa procedimentos reproduzíveis de evidência histórica. Resultados anteriores não validam automaticamente a revisão atual. O registro de 16/11/2026 abaixo precede a política de dois leitores e finalização `safe`.
 
 ## Verificações locais (sem rede)
 
-| Verificação | Resultado |
+| Comando | Objetivo, não resultado certificado desta revisão |
 | --- | --- |
-| `npm test` | Executa a suíte unitária completa sem rede: domínio/ledger, wallet providers, integração ERC-4337, HTTP, proxy RPC, SSE, certificados de reserva e componentes. |
-| `npm run typecheck` | Passou. |
-| `npm run build` | Build de produção passou. |
-| `npm run test:api` | Exercita a API HTTP de ponta a ponta contra o servidor local (modo simulado): login, ida e volta, reservas, falhas, expiração, idempotência, rede e isolamento entre contas. |
+| `npm test` | Suíte unitária com SQLite/chaves temporários e RPC, bundler, Privy e tesouraria falsos. |
+| `npm run typecheck` | Tipagem do projeto. |
+| `npm run build` | Build de produção. |
+| `npm run test:api` | Jornada HTTP contra servidor local isolado, no modo simulado. |
+| `npm run test:coverage:reservation` | Cobertura do comprovante de reserva; meta mínima de 80% em cada métrica. |
+| `npm run zk:test` e `npm run zk:reservation:test` | Provas reais dos dois circuitos, vínculos esperados e rejeição de adulterações. |
+| `npm audit --omit=dev --audit-level=high` | Advisories de produção na data da execução; não equivale a auditoria formal. |
 
-No Windows, rode o Vitest pelo **PowerShell**; no Git Bash a diferença de maiúscula na letra do drive faz a suíte carregar duas vezes ("failed to find the current suite").
+No Windows nativo, use PowerShell e `npm.cmd`, dependências instaladas no próprio Windows e diretório pessoal para arquivos privados. Compatibilidade documentada, workflow configurado ou sucesso no Linux não são evidência de execução Windows: registre os resultados efetivos e a revisão testada separadamente.
 
-Os testes unitários cobrem, com RPC, bundler e Privy falsos: conservação do total, precisão em seis decimais sem ponto flutuante, reserva e estorno, idempotência, liquidação única com observações concorrentes, expiração por assinatura e por observação, retomada após reabrir o SQLite, receipt revertido, `Transfer` adulterado, transação do bundle fora do EntryPoint ou por `handleAggregatedOps`, `UserOperationEvent` com emissor/hash/sender divergentes, `success=false` atribuído, allowlist e sanitização do proxy `/api/rpc` e entrega de eventos SSE.
+O aceite da revisão exige testes focados de dois RPCs concordantes/divergentes e bloco `safe`; token fixado e legado indeterminado manual; candidato privado recuperado após reinício; três tentativas AA totais vitalícias sem reset por ACK/restart; concorrência e orçamento legado desconhecido. Também distingue preparação falha pré-envio, assinatura não recebida antes do envio, falha atribuída finalizada, pós-envio inconclusivo com reserva retida e `timeout` exclusivamente simulado.
 
 ## Verificações com a Sepolia
 
@@ -22,11 +25,11 @@ Os testes unitários cobrem, com RPC, bundler e Privy falsos: conservação do t
 | `npm run preflight:poc` | Presença e formato das variáveis, sem rede e sem imprimir valores. | Tudo OK. |
 | `npm run diagnose:sepolia` | chainId 11155111, bytecode e `decimals() = 6` do token, ETH e mUSDC da tesouraria, Pimlico com EntryPoint v0.6. | Todas as linhas `PASS`. |
 | `npm run reconcile:onchain` | Somente leitura: compara, por conta, o saldo de wallet do ledger com `balanceOf(smartAccount)` do Mock USDC e mostra os saldos da tesouraria. | Código 0, sem contas `DIVERGENTE`. Depósitos fora do app aparecem como divergência. |
-| `npm run test:integration` | Suíte de integração contra a Sepolia real. **Somente leitura por padrão**; com `POC_INTEGRATION_WRITE=1` também envia transações de teste (gasta ETH e mUSDC de teste). | Leitura verde; a execução com escrita ainda precisa ser registrada aqui. |
+| `npm run test:integration` | Suíte Sepolia real; leitura por padrão. `POC_INTEGRATION_WRITE=1` envia transações e gasta ativos de teste. Requer autorização e ambiente de teste dedicado. | Resultado novo não registrado aqui. |
 
 ## Evidência ponta a ponta (16/11/2026)
 
-Executado ao vivo na Sepolia com `WALLET_PROVIDER=privy`:
+Registro histórico de execução ao vivo na Sepolia com `WALLET_PROVIDER=privy` (não reexecutado para a revisão atual):
 
 1. Login demo → login Privy por e-mail → servidor derivou a Coinbase Smart Account (ERC-4337, EntryPoint v0.6, dona = EOA embedded Privy).
 2. **MB → wallet:** a tesouraria enviou Mock USDC para a smart account, pagando o gas; o worker verificou receipt e `Transfer` e a operação ficou **Confirmada**.
@@ -40,7 +43,10 @@ Ainda não registrados como executados ao vivo: falha controlada em cada direç�
 ## Limites
 
 - Os testes unitários usam doubles; não certificam o comportamento de Privy, Pimlico ou Alchemy sob falhas reais. A evidência real é a jornada acima e as verificações com rede.
-- Limitações conhecidas que exigem reconciliação manual: estorno por expiração seguido de mineração tardia, e queda após a transmissão da tesouraria antes de gravar o hash ([security.md](security.md)).
+- Pós-envio inconclusivo não estorna por expiração: mantém reserva, inclusive se houver mineração tardia. Legado ambíguo, token indeterminado e ausência persistente de evidência podem exigir reconciliação manual ([security.md](security.md)).
 - Processo único: SQLite local, barramento SSE e rate limiter em memória.
 - Depósitos feitos fora do app direto na smart account não são importados no ledger.
 - Nada aqui valida segurança para produção, mainnet, ativos reais ou integração com a infraestrutura do Mercado Bitcoin.
+- Origens HTTPS distintas são o mínimo validado, não prova de independência operacional. Conluio ou erro comum entre RPCs permanece um limite.
+- O certificado de reserva cobre captura assinada, integridade pública, relação privada e vínculo ao `expected`; não cobre solvência, banco, passivos completos, liquidação on-chain, identidade econômica, honestidade pré-assinatura ou auditoria formal.
+- Não se declara CI Linux/Windows verde nem revisão independente concluída sem evidência da revisão correspondente. O PR #2 já foi integrado; uma nova publicação contra `main` depende dos gates atuais, sem reaproveitar o aceite daquele PR.

@@ -19,8 +19,8 @@ afterEach(() => {
 function operation(overrides: Partial<PersistedOperation> = {}): PersistedOperation {
   return {
     id: "tx-1", accountId: "account-1", direction: "mb_to_wallet", status: "processing", amountCents: 100n,
-    amountUnits: null, outcome: "confirmed", walletAddress: null, ownerAddress: null, fromAddress: null, toAddress: null,
-    txHash: null, userOpHash: null, createdAt: 1_000, submittedAt: null, ...overrides,
+    amountUnits: null, outcome: "confirmed", walletAddress: null, ownerAddress: null, fromAddress: null, toAddress: null, token: null,
+    txHash: null, candidateTxHash: null, userOpHash: null, createdAt: 1_000, submittedAt: null, ...overrides,
   };
 }
 

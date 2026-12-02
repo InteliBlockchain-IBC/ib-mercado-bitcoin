@@ -53,8 +53,9 @@ function userOpReceipt(overrides: Partial<UserOperationReceiptLike> = {}): UserO
 function makeProvider(
   verifyResult: VerificationResult | Error = { status: "confirmed", blockNumber: 1n },
   receipt: UserOperationReceiptLike | null | Error = null,
+  configuredToken: Hex = TOKEN,
 ) {
-  const prepareTransfer = vi.fn(async (_to: Hex, _units: bigint) => ({ txHash: TX }));
+  const prepareTransfer = vi.fn(async (_to: Hex, _units: bigint, _token?: Hex) => ({ txHash: TX }));
   const verify = vi.fn(async (_client: unknown, _expected: ExpectedTransfer): Promise<VerificationResult> => {
     if (verifyResult instanceof Error) throw verifyResult;
     return verifyResult;
@@ -64,9 +65,10 @@ function makeProvider(
     return receipt;
   });
   const provider = new PrivyWalletProvider({
-    token: TOKEN,
+    token: configuredToken,
     treasury: { address: TREASURY, prepareTransfer },
     publicClient: {} as never,
+    confirmationClient: {} as never,
     userOperations: { getUserOperationReceipt },
     verify,
   });
@@ -76,8 +78,8 @@ function makeProvider(
 function operation(overrides: Partial<PersistedOperation> = {}): PersistedOperation {
   return {
     id: "tx-1", accountId: "account-1", direction: "mb_to_wallet", status: "submitted", amountCents: 1_250n,
-    amountUnits: 12_500_000n, outcome: "confirmed", walletAddress: USER, ownerAddress: OWNER, fromAddress: TREASURY, toAddress: USER,
-    txHash: TX, userOpHash: null, createdAt: 1_000, submittedAt: 1_000, ...overrides,
+    amountUnits: 12_500_000n, outcome: "confirmed", walletAddress: USER, ownerAddress: OWNER, fromAddress: TREASURY, toAddress: USER, token: TOKEN,
+    txHash: TX, candidateTxHash: null, userOpHash: null, createdAt: 1_000, submittedAt: 1_000, ...overrides,
   };
 }
 
@@ -99,7 +101,7 @@ test("mb_to_wallet: submit envia pela tesouraria e devolve o hash sem aguardar",
   const { provider, prepareTransfer } = makeProvider();
   const result = await provider.submit(operation({ status: "processing", txHash: null }));
   assert.deepEqual(result, { status: "submitted", txHash: TX });
-  assert.deepEqual(prepareTransfer.mock.calls, [[USER, 12_500_000n]]);
+  assert.deepEqual(prepareTransfer.mock.calls, [[USER, 12_500_000n, TOKEN]]);
   assert.equal(fetchMock.mock.calls.length, 0);
 });
 
@@ -114,6 +116,23 @@ test("wallet_to_mb: submit não envia nada e pede assinatura do usuário", async
   assert.equal(provider.signatureRequest({ ...op, status: "submitted" }), null);
   assert.equal(provider.signatureRequest({ ...op, ownerAddress: null }), null, "sem EOA dona não há como assinar");
   assert.equal(provider.signatureRequest(operation()), null);
+});
+
+test("treasury preparation uses the persisted token rather than a new configured contract", async () => {
+  const { provider, prepareTransfer } = makeProvider(undefined, null, `0x${"22".repeat(20)}`);
+  await provider.submit(operation({ status: "processing", txHash: null }));
+  assert.deepEqual(prepareTransfer.mock.calls, [[USER, 12_500_000n, TOKEN]]);
+});
+
+test("indeterminate token needs neither provider configuration nor a signing key to remain pending", async () => {
+  const load = vi.fn(() => { throw new Error("configuration must not be accessed"); });
+  const provider = new PrivyWalletProvider(load);
+  const op = operation({ direction: "wallet_to_mb", status: "awaiting_user_signature", token: null });
+  assert.equal(provider.signatureRequest(op), null);
+  assert.deepEqual(await provider.observe(op), { status: "pending" });
+  await assert.rejects(() => provider.broadcast(op, "0x1234"), /conciliação manual/);
+  await assert.rejects(() => provider.submit(op), /conciliação manual/);
+  assert.equal(load.mock.calls.length, 0);
 });
 
 const returning = (overrides: Partial<PersistedOperation> = {}) => operation({
@@ -160,7 +179,7 @@ test("wallet_to_mb: bundler descobre o bundle e o receipt RPC decide", async () 
   );
 
   const pendingRpc = makeProvider({ status: "pending" }, untrustedBundlerMetadata);
-  assert.deepEqual(await pendingRpc.provider.observe(returning()), { status: "pending" });
+  assert.deepEqual(await pendingRpc.provider.observe(returning()), { status: "pending", candidateTxHash: BUNDLE_TX });
 
   const failedRpc = makeProvider(
     {

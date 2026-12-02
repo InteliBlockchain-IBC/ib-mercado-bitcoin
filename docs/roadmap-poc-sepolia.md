@@ -1,27 +1,28 @@
 # Roadmap da PoC Sepolia
 
-**Status:** PoC funcionando de ponta a ponta na Sepolia (16/11/2026); restam as demonstrações ao vivo de falha e os itens listados abaixo.  
-**Objetivo:** demonstrar transferências reais de Mock USDC nos dois sentidos entre a conta custodial simulada e uma embedded wallet Privy, usando Sepolia e preservando as regras do ledger.  
-**Fora do escopo:** mainnet, ativos reais, paymaster, publicação pública, integração com APIs privadas do Mercado Bitcoin e migração para PostgreSQL.
+**Status:** jornada Sepolia registrada em 16/11/2026; esse registro não certifica a revisão atual com dois RPCs e finalização `safe`.
+**Objetivo:** transferências de Mock USDC nos dois sentidos, preservando reserva, token fixado, reconciliação durável e comprovante privado verificável independentemente.
+**Fora do escopo:** mainnet, ativos reais, paymaster, publicação pública, APIs privadas do Mercado Bitcoin, PostgreSQL e auditoria formal.
 
-## Status por fase
+## Status e aceite atual
 
-| Fase | Status | Evidência |
-| --- | --- | --- |
-| 0 — Base verde | ✅ | 94 testes unitários sem rede, `typecheck` e `build` passando ([validation.md](validation.md)). |
-| 1 — Sepolia e contrato | ✅ | Mock USDC de 6 decimais em `0xbfc1B31e08B80383717FfB71Fc82a68c06Bb4f7d`; tesouraria com ETH e ~10.000 mUSDC; `preflight:poc` e `diagnose:sepolia` com todas as linhas `PASS`. |
-| 2 — Fluxo persistente | ✅ | Estados `processing`, `awaiting_user_signature`, `submitted`, `unknown`, `confirmed` e `failed` no SQLite; hashes únicos; liquidação protegida por status; worker de reconciliação (`POC_RECONCILE_INTERVAL_MS`, padrão 5 s) que retoma pendências após reinício; persistência antes da transmissão, observação contínua após timeout e estorno se a assinatura não chegar no prazo. |
-| 3 — Adaptadores reais | ✅ | Coinbase Smart Account (ERC-4337, EntryPoint v0.6, dona = EOA Privy, bundler Pimlico, sem paymaster). MB → wallet (tesouraria) e wallet → MB (UserOperation assinada no navegador via `/api/rpc`) confirmados na Sepolia; UI atualizada por SSE. |
-| 4 — Integração e demo | ⏳ | Feito: `test:integration` (somente leitura por padrão), `reconcile:onchain`, docs atualizadas e [roteiro de demo](roteiro-demo.md). Falta: itens abaixo. |
+| Área | Aceite necessário |
+| --- | --- |
+| Evidência on-chain | Dois leitores Sepolia concordam em toda evidência normalizada, cabeça `safe` e bloco canônico, tanto para confirmar quanto para falha atribuída. Divergência mantém reserva. |
+| Configuração | `ALCHEMY_RPC_URL` e `CONFIRMATION_RPC_URL` HTTPS de origens distintas; operador seleciona provedores operacionalmente independentes. Conluio/erro comum permanece limite. |
+| Recuperação | Token persistido, candidato de bundle privado, três tentativas AA totais vitalícias reivindicadas atomicamente, sem reset por ACK/restart. Legado sem orçamento conhecido não retransmite; token indeterminado não liquida, estorna nem transmite automaticamente. |
+| Jornada | Sucesso nos dois sentidos, preparação falha antes do envio, assinatura não recebida pré-envio, pós-envio inconclusivo retendo reserva, falha atribuída finalizada e retomada sem duplicidade. `timeout` com estorno é só simulado. |
+| ZK | Captura assinada, integridade pública, relação privada e vínculo ao `expected` previamente confiado; verificador independente sem SQLite/chave privada. |
+| Validação | Resultados da revisão atual registrados separadamente de evidência histórica; CI Linux e Windows não presumidos verdes. |
 
-### Itens remanescentes
+### Publicação e demonstração
 
-- Executar ao vivo a falha controlada em cada direção e a retomada após reinício, seguindo o [roteiro de demo](roteiro-demo.md).
-- Executar a suíte de integração com escrita (`POC_INTEGRATION_WRITE=1 npm run test:integration`) e registrar o resultado em [validation.md](validation.md).
-- Abrir o PR de `feat/poc-sepolia-account-abstraction` para `main`.
-- Rotacionar as chaves usadas durante o desenvolvimento (Privy App Secret, Pimlico, Alchemy e chave da tesouraria) antes de qualquer compartilhamento do ambiente.
+- O PR #2 já foi integrado. A próxima publicação será uma nova PR contra `main`, somente após os gates da revisão atual; não há nova URL registrada aqui.
+- Ensaiar conforme o [roteiro](roteiro-demo.md), reservando minutos de latência variável até `safe`, sem promessa de 15–30 segundos e sem bypass.
+- Verificações Sepolia com rede e especialmente escrita exigem ambiente de teste e autorização; não são substituídas por testes com fakes.
+- Rotacionar credenciais antes de compartilhar qualquer ambiente e manter os pins de compatibilidade AppKit sob revisão explícita.
 
-O plano original segue abaixo, sem alterações, como referência do aceite.
+As fases abaixo são o plano de referência, não um registro de gates já aprovados.
 
 ## Resultado de aceite da PoC
 
@@ -60,8 +61,8 @@ O demo deve apresentar pelo menos um sucesso e uma falha ou expiração controla
 - Implantar ou selecionar um Mock USDC de seis decimais em Sepolia e versionar ABI, endereço e script de verificação.
 - Criar e financiar a tesouraria de teste com Mock USDC e ETH Sepolia, isolando a chave em variável exclusivamente server-side.
 - Criar projeto Privy, habilitar embedded wallet e configurar origem local/de homologação.
-- Configurar RPC e bundler Sepolia; declarar todas as variáveis em `.env.example` sem valores secretos.
-- Implementar verificação de configuração no boot: chain ID, endereços válidos, bytecode do token e `decimals() === 6`.
+- Configurar dois RPCs Sepolia (`ALCHEMY_RPC_URL` e `CONFIRMATION_RPC_URL`) e bundler; declarar variáveis sem segredos.
+- Validar configuração, Sepolia, endereços, bytecode e seis decimais; exigir concordância e finalização `safe` para decisões on-chain terminais.
 
 ### Aceite
 
@@ -80,14 +81,14 @@ O demo deve apresentar pelo menos um sucesso e uma falha ou expiração controla
 
 ### Fluxos-alvo
 
-**MB → wallet:** reservar saldo custodial → enviar `MockUSDC.transfer(wallet, valor)` pela tesouraria → persistir hash → validar receipt e evento → consumir reserva e creditar wallet.
+**MB → wallet:** reservar com token fixado → preparar e persistir transação assinada/hash → transmitir → verificar nos dois leitores e aguardar bloco canônico `safe` → liquidar uma vez.
 
-**Wallet → MB:** reservar saldo da wallet → pedir assinatura/envio à embedded wallet no browser → registrar hash recebido → validar receipt e evento no servidor → consumir reserva e creditar custodial.
+**Wallet → MB:** reservar com token fixado → receber e persistir UserOperation assinada/hash → reivindicar tentativa antes de enviar ao bundler → observar candidatos privados → verificar vínculo, segmento e finalização `safe` nos dois leitores → liquidar uma vez.
 
 ### Aceite
 
 - Reiniciar o processo entre `submitted` e a confirmação não cria crédito duplicado nem perde a operação.
-- Receipt revertido mantém o saldo destino intacto e libera exatamente a reserva correta.
+- Receipt revertido só libera a reserva quando a falha é atribuída e finalizada em ambos os leitores; legado ambíguo retém reserva para reconciliação manual.
 - Um hash de outra rede, token, origem, destino ou valor nunca confirma uma transferência.
 
 ## Fase 3 — Implementar os adaptadores reais
@@ -118,7 +119,7 @@ O demo deve apresentar pelo menos um sucesso e uma falha ou expiração controla
 
 ### Aceite final
 
-- CI local verde: teste, typecheck e build.
+- Testes, typecheck, build, ZK, cobertura e auditoria com resultados atuais; CI Linux/Windows efetivamente observada, não inferida.
 - Em Sepolia, cada direção passa por sucesso e falha controlada.
 - Após reinício no meio de uma operação, a reconciliação chega ao mesmo resultado sem duplicidade.
 - O repositório declara claramente que a PoC usa ativos de teste e não é produto oficial nem apto a produção.
@@ -135,5 +136,6 @@ O demo deve apresentar pelo menos um sucesso e uma falha ou expiração controla
 
 - **Credenciais e fundos Sepolia:** dono responsável por Privy, RPC/bundler e tesouraria de teste.
 - **Contrato Mock USDC:** endereço, ABI, seis decimais e permissões da tesouraria precisam ser confirmados antes da Fase 3.
-- **Política de timeout:** a equipe precisa definir quando uma operação `unknown` pode ser estornada na PoC.
+- **Operações inconclusivas:** timeout pós-envio nunca autoriza estorno. Reconciliação manual exige evidência externa suficiente; nenhuma redução de latência pode contornar `safe`.
 - **Autorização de marca:** não publicar ou apresentar como plataforma oficial sem a aprovação prevista no TAP.
+- **Alcance ZK:** não anunciar solvência, reservas bancárias, passivos completos, liquidação on-chain, identidade econômica, honestidade pré-assinatura ou auditoria formal. O operador pode assinar uma captura fictícia coerente.

@@ -354,7 +354,7 @@ it("matches Privy persisted units and keeps the signed historical token after pr
   const directory = mkdtempSync(join(tmpdir(),"reservation-privy-"));
   onTestFinished(()=>rmSync(directory,{recursive:true,force:true}));
   const path = join(directory,"ledger.sqlite");
-  const provider = (configuredToken: `0x${string}`) => new PrivyWalletProvider({token:configuredToken,treasury:{address:treasury,prepareTransfer:async()=>({txHash:("0x"+"dd".repeat(32)) as `0x${string}`})},publicClient:{} as never,userOperations:{getUserOperationReceipt:async()=>null}});
+  const provider = (configuredToken: `0x${string}`) => new PrivyWalletProvider({token:configuredToken,treasury:{address:treasury,prepareTransfer:async()=>({txHash:("0x"+"dd".repeat(32)) as `0x${string}`})},publicClient:{} as never,confirmationClient:{} as never,userOperations:{getUserOperationReceipt:async()=>null}});
   const first = syntheticLedger(path,provider(token));
   first.requestCode("privy-capture@example.test");
   const login = first.login("privy-capture@example.test","123456"), accountId = first.accountForSession(login.token)!;

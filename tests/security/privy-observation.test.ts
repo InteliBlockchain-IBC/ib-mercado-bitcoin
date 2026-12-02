@@ -1,7 +1,7 @@
 import { syntheticLedger } from "../helpers/synthetic-ledger.ts";
-import { test, onTestFinished } from "vitest";
+import { test, onTestFinished, vi } from "vitest";
 import assert from "node:assert/strict";
-import { encodeAbiParameters, encodeEventTopics, encodeFunctionData, getAddress, parseAbi, toHex } from "viem";
+import { encodeAbiParameters, encodeEventTopics, encodeFunctionData, getAddress, keccak256, parseAbi, toHex } from "viem";
 import { entryPoint06Abi, getUserOperationHash } from "viem/account-abstraction";
 import {
   ENTRY_POINT_V06,
@@ -10,12 +10,15 @@ import {
   mockUsdcAbi,
   type ExpectedTransfer,
   type ReceiptReader,
+  type ReceiptTransaction,
+  type TransferReceipt,
   type UserOperationReceiptLike,
   type VerificationResult,
 } from "../../src/lib/chain/index.ts";
 import { Ledger } from "../../src/lib/domain/ledger.ts";
 import { PrivyWalletProvider } from "../../src/lib/wallet/privy-wallet-provider.ts";
 import type { PersistedOperation } from "../../src/lib/wallet/wallet-provider.ts";
+import { POST } from "../../src/app/api/[...path]/route.ts";
 
 type Hex = `0x${string}`;
 const TOKEN = getAddress(`0x${"1".repeat(40)}`);
@@ -31,7 +34,7 @@ const operationCallData = (amountUnits: bigint) => encodeFunctionData({
 });
 const SIGNED_OPERATION = {
   sender: USER, nonce: 0n, initCode: "0x",
-  callData: operationCallData(5_000_000n),
+  callData: operationCallData(12_500_000n),
   callGasLimit: 100_000n, verificationGasLimit: 100_000n, preVerificationGas: 21_000n,
   maxFeePerGas: 1n, maxPriorityFeePerGas: 1n, paymasterAndData: "0x", signature: "0x1234",
 } as const;
@@ -123,7 +126,9 @@ function aaOperation(overrides: Partial<PersistedOperation> = {}): PersistedOper
     ownerAddress: OWNER,
     fromAddress: USER,
     toAddress: TREASURY,
+    token: TOKEN,
     txHash: null,
+    candidateTxHash: null,
     userOpHash: USER_OP,
     createdAt: 1_000,
     submittedAt: 1_000,
@@ -146,10 +151,57 @@ function makeProvider(verifyResult: VerificationResult | Error, receipt: UserOpe
     token: TOKEN,
     treasury: { address: TREASURY, prepareTransfer: async () => ({ txHash: TX }) },
     publicClient: {} as never,
+    confirmationClient: {} as never,
     userOperations: { getUserOperationReceipt },
     verify,
   });
   return { provider, verifyCalls: () => verifyCalls };
+}
+
+interface MinedTransaction extends ReceiptTransaction {
+  typeHex: "0x2";
+  blockHash: Hex;
+  blockNumber: bigint;
+  transactionIndex: number;
+  gasPrice: bigint;
+}
+
+function minedTransaction(hash: Hex, from: Hex, to: Hex, input: Hex): MinedTransaction {
+  return {
+    hash, from, to, input, blockHash: BLOCK_HASH, blockNumber: 5n, transactionIndex: 0,
+    nonce: 0, value: 0n, gas: 1_000_000n, chainId: 11155111, type: "eip1559", typeHex: "0x2",
+    gasPrice: 2n, maxFeePerGas: 2n, maxPriorityFeePerGas: 1n, accessList: [],
+    r: TX, s: BLOCK_HASH, v: 0n, yParity: 0,
+  };
+}
+
+function receiptBloom(logs: UserOperationReceiptLike["logs"]): Hex {
+  const bloom = Buffer.alloc(256);
+  const include = (value: Hex) => {
+    const digest = Buffer.from(keccak256(value).slice(2), "hex");
+    for (let offset = 0; offset < 6; offset += 2) {
+      const bit = digest.readUInt16BE(offset) & 2047;
+      const byte = 255 - (bit >> 3);
+      bloom[byte] = bloom[byte]! | (1 << (bit & 7));
+    }
+  };
+  for (const log of logs) {
+    include(log.address);
+    for (const topic of log.topics) include(topic);
+  }
+  return `0x${bloom.toString("hex")}`;
+}
+
+function minedReceipt(transaction: MinedTransaction, logs: UserOperationReceiptLike["logs"]): TransferReceipt {
+  return {
+    status: "success", transactionHash: transaction.hash, blockHash: transaction.blockHash, blockNumber: transaction.blockNumber,
+    from: transaction.from, to: transaction.to, contractAddress: null, transactionIndex: transaction.transactionIndex, type: transaction.type,
+    gasUsed: 75_000n, cumulativeGasUsed: 75_000n, effectiveGasPrice: transaction.gasPrice, logsBloom: receiptBloom(logs),
+    logs: logs.map((log, logIndex) => ({
+      ...log, blockHash: transaction.blockHash, blockNumber: transaction.blockNumber,
+      transactionHash: transaction.hash, transactionIndex: transaction.transactionIndex, logIndex, removed: false,
+    })),
+  };
 }
 
 /** Receipt RPC sintético do bundle; o provider usa o `verifyTransfer` real (sem injeção). */
@@ -157,18 +209,12 @@ function rpcReceipt(
   logs: UserOperationReceiptLike["logs"],
   operations: readonly SignedOperationFixture[] = [SIGNED_OPERATION],
 ): ReceiptReader {
+  const input = encodeFunctionData({ abi: entryPoint06Abi, functionName: "handleOps", args: [operations, TREASURY] });
   return {
     getChainId: async () => 11155111,
-    getTransaction: async ({ hash }) => ({
-      hash, blockHash: BLOCK_HASH, blockNumber: 5n, to: ENTRY_POINT_V06,
-      input: encodeFunctionData({ abi: entryPoint06Abi, functionName: "handleOps", args: [operations, TREASURY] }),
-    }),
-    getTransactionReceipt: async ({ hash }) => ({
-      status: "success", transactionHash: hash, blockHash: BLOCK_HASH, blockNumber: 5n,
-      logs: logs.map((log, logIndex) => ({
-        ...log, blockHash: BLOCK_HASH, blockNumber: 5n, transactionHash: hash, logIndex, removed: false,
-      })),
-    }),
+    getBlock: async () => ({ number: 5n, hash: BLOCK_HASH }),
+    getTransaction: async ({ hash }) => minedTransaction(hash, OWNER, ENTRY_POINT_V06, input),
+    getTransactionReceipt: async ({ hash }) => minedReceipt(minedTransaction(hash, OWNER, ENTRY_POINT_V06, input), logs),
   };
 }
 
@@ -181,6 +227,7 @@ function makeDefaultProvider(
     token: TOKEN,
     treasury: { address: TREASURY, prepareTransfer: async () => ({ txHash: TX }) },
     publicClient: rpcReceipt(rpcLogs, operations),
+    confirmationClient: rpcReceipt(rpcLogs, operations),
     userOperations: { getUserOperationReceipt: async () => receipt },
   });
 }
@@ -283,18 +330,22 @@ test("AUD-001: evento alvo com Transfer no segmento imediatamente anterior confi
     chainId: 11155111, entryPointAddress: ENTRY_POINT_V06, entryPointVersion: "0.6",
     userOperation: otherOperation,
   });
+  const targetOperation = { ...SIGNED_OPERATION, callData: operationCallData(5_000_000n) };
+  const targetHash = getUserOperationHash({
+    chainId: 11155111, entryPointAddress: ENTRY_POINT_V06, entryPointVersion: "0.6", userOperation: targetOperation,
+  });
   const receipt = userOpReceipt({
     logs: [
       beforeExecutionLog(),
       transferLog(99n, OWNER),
       userOperationEventLog(otherOp, OWNER),
       transferLog(5_000_000n),
-      userOperationEventLog(USER_OP),
+      userOperationEventLog(targetHash),
     ],
   });
   const outcome = await observeWithoutThrowing(
-    makeDefaultProvider(receipt, receipt.logs, [otherOperation, SIGNED_OPERATION]),
-    aaOperation({ amountCents: 500n, amountUnits: 5_000_000n }),
+    makeDefaultProvider(receipt, receipt.logs, [otherOperation, targetOperation]),
+    aaOperation({ userOpHash: targetHash, amountCents: 500n, amountUnits: 5_000_000n }),
   );
   assert.deepEqual(outcome, { status: "confirmed", txHash: BUNDLE_TX });
 });
@@ -305,12 +356,31 @@ test("transação revertida de terceiro informada pelo bundler não vira falha t
     reason: "Transação revertida na rede.",
     failureEvidence: "transaction",
   }, userOpReceipt());
-  await assert.rejects(() => falseAssociation.provider.observe(aaOperation()), /associação|eventos AA|EntryPoint|conciliação/i);
+  assert.deepEqual(await falseAssociation.provider.observe(aaOperation()), { status: "pending", candidateTxHash: BUNDLE_TX });
 });
 
 test("UserOperation válida continua confirmada", async () => {
   const { provider } = makeProvider({ status: "confirmed", blockNumber: 5n }, userOpReceipt());
   assert.deepEqual(await provider.observe(aaOperation()), { status: "confirmed", txHash: BUNDLE_TX });
+});
+
+test("old-token direct receipt is observable after config changes; new-token receipt cannot settle it", async () => {
+  const configuredToken = `0x${"22".repeat(20)}` as const;
+  let logs: UserOperationReceiptLike["logs"] = [{ ...transferLog(12_500_000n, TREASURY, USER), address: configuredToken }];
+  const reader = (): ReceiptReader => ({
+    getChainId: async () => 11155111,
+    getBlock: async () => ({ number: 5n, hash: BLOCK_HASH }),
+    getTransaction: async ({ hash }) => minedTransaction(hash, TREASURY, TOKEN, encodeTransferCall(USER, 12_500_000n)),
+    getTransactionReceipt: async ({ hash }) => minedReceipt(minedTransaction(hash, TREASURY, TOKEN, encodeTransferCall(USER, 12_500_000n)), logs),
+  });
+  const provider = new PrivyWalletProvider({
+    token: configuredToken, treasury: { address: TREASURY, prepareTransfer: async () => ({ txHash: TX }) },
+    publicClient: reader(), confirmationClient: reader(), userOperations: { getUserOperationReceipt: async () => null },
+  });
+  const operation = aaOperation({ direction: "mb_to_wallet", txHash: TX, userOpHash: null, fromAddress: TREASURY, toAddress: USER });
+  assert.equal((await provider.observe(operation)).status, "pending");
+  logs = [transferLog(12_500_000n, TREASURY, USER)];
+  assert.equal((await provider.observe(operation)).status, "confirmed");
 });
 
 test.each([
@@ -320,25 +390,50 @@ test.each([
 ] as const)(
   "AUD-001: attributed failure refunds only durable signed provenance (%s)",
   async (_label, markLegacy, hashOnly, shouldRefund) => {
-    const observedOperation = hashOnly ? { ...SIGNED_OPERATION, callData: "0x1234" as Hex } : SIGNED_OPERATION;
+    const observedOperation = { ...SIGNED_OPERATION, callData: hashOnly ? "0x1234" as Hex : operationCallData(5_000_000n) };
     const observedHash = getUserOperationHash({
       chainId: 11155111, entryPointAddress: ENTRY_POINT_V06, entryPointVersion: "0.6", userOperation: observedOperation,
     });
     let bundlerReceipt: UserOperationReceiptLike | null = null;
     let rpcLogs: UserOperationReceiptLike["logs"] = [transferLog(10_000_000n, TREASURY, USER)];
+    let safeBlock = 5n;
+    const previousBlockHash = `0x${"99".repeat(32)}` as Hex;
     const provider = new PrivyWalletProvider({
       token: TOKEN,
       treasury: { address: TREASURY, prepareTransfer: async () => ({ txHash: TX }) },
       publicClient: {
         getChainId: async () => 11155111,
-        getTransaction: (args) => rpcReceipt(rpcLogs, [observedOperation]).getTransaction(args),
-        getTransactionReceipt: (args) => rpcReceipt(rpcLogs, [observedOperation]).getTransactionReceipt(args),
+        getBlock: async (args) => ({ number: "blockTag" in args ? safeBlock : 5n, hash: "blockTag" in args && safeBlock < 5n ? previousBlockHash : BLOCK_HASH }),
+        getTransaction: async (args) => args.hash === TX
+          ? minedTransaction(TX, TREASURY, TOKEN, encodeTransferCall(USER, 10_000_000n))
+          : rpcReceipt(rpcLogs, [observedOperation]).getTransaction(args),
+        getTransactionReceipt: async (args) => args.hash === TX
+          ? minedReceipt(minedTransaction(TX, TREASURY, TOKEN, encodeTransferCall(USER, 10_000_000n)), rpcLogs)
+          : rpcReceipt(rpcLogs, [observedOperation]).getTransactionReceipt(args),
+      },
+      confirmationClient: {
+        getChainId: async () => 11155111,
+        getBlock: async (args) => ({ number: "blockTag" in args ? safeBlock : 5n, hash: "blockTag" in args && safeBlock < 5n ? previousBlockHash : BLOCK_HASH }),
+        getTransaction: async (args) => args.hash === TX
+          ? minedTransaction(TX, TREASURY, TOKEN, encodeTransferCall(USER, 10_000_000n))
+          : rpcReceipt(rpcLogs, [observedOperation]).getTransaction(args),
+        getTransactionReceipt: async (args) => args.hash === TX
+          ? minedReceipt(minedTransaction(TX, TREASURY, TOKEN, encodeTransferCall(USER, 10_000_000n)), rpcLogs)
+          : rpcReceipt(rpcLogs, [observedOperation]).getTransactionReceipt(args),
       },
       userOperations: { getUserOperationReceipt: async () => bundlerReceipt },
       broadcast: async () => {},
     });
     const ledger = syntheticLedger(":memory:", provider);
     onTestFinished(() => ledger.close());
+    const globals = globalThis as typeof globalThis & { mbBridgeLedger?: Ledger };
+    const previous = globals.mbBridgeLedger;
+    globals.mbBridgeLedger = ledger;
+    const clock = vi.spyOn(Date, "now").mockReturnValue(NOW + 20);
+    vi.stubEnv("ALCHEMY_RPC_URL", "https://primary.example.test/rpc");
+    vi.stubEnv("CONFIRMATION_RPC_URL", "https://secondary.example.test/rpc");
+    vi.stubEnv("PIMLICO_API_KEY", "synthetic-test-key");
+    onTestFinished(() => { globals.mbBridgeLedger = previous; clock.mockRestore(); vi.unstubAllEnvs(); });
     ledger.requestCode("attributed-failure@example.test", NOW);
     const login = ledger.login("attributed-failure@example.test", "123456", NOW);
     const accountId = ledger.accountForSession(login.token, NOW)!;
@@ -360,20 +455,44 @@ test.each([
       );
     }
     const signed = hashOnly ? undefined : parseSignedUserOperation(
-      JSON.parse(JSON.stringify(SIGNED_OPERATION, (_key, value) => typeof value === "bigint" ? toHex(value) : value)),
+      JSON.parse(JSON.stringify(observedOperation, (_key, value) => typeof value === "bigint" ? toHex(value) : value)),
       awaiting.transactions[0].signatureRequest,
     );
     if (signed) assert.equal(signed.hash, observedHash);
-    ledger.submitUserOperation(accountId, operationId, observedHash, NOW + 20, signed?.payload, hashOnly);
+    if (!markLegacy) {
+      const rejected = await POST(new Request(`http://localhost/api/transfers/${operationId}/submission`, {
+        method: "POST", headers: { origin: "http://localhost", "content-type": "application/json", cookie: `mb_demo_session=${login.token}` },
+        body: JSON.stringify({ userOpHash: observedHash }),
+      }));
+      assert.equal(rejected.status, 409);
+      assert.equal((await rejected.json()).error.code, "SIGNED_USER_OPERATION_REQUIRED");
+    }
+    const suffix = hashOnly ? "submission" : "rpc";
+    const raw = JSON.parse(JSON.stringify(observedOperation, (_key, value) => typeof value === "bigint" ? toHex(value) : value));
+    const body = hashOnly ? { userOpHash: observedHash } : { jsonrpc: "2.0", id: 1, method: "eth_sendUserOperation", params: [raw, ENTRY_POINT_V06] };
+    const response = await POST(new Request(`http://localhost/api/transfers/${operationId}/${suffix}`, {
+      method: "POST", headers: { origin: "http://localhost", "content-type": "application/json", cookie: `mb_demo_session=${login.token}` }, body: JSON.stringify(body),
+    }));
+    assert.equal(response.status, 200);
+    if (!hashOnly) assert.equal((await response.json()).result, observedHash);
     await ledger.advance(accountId, NOW + 21);
+    if (signed) {
+      await ledger.advance(accountId, NOW + 3_021);
+      await ledger.advance(accountId, NOW + 6_021);
+    }
     const persisted = ledger.db.prepare("SELECT signed_payload FROM transfers WHERE id = ?").get(operationId) as {
       signed_payload: string | null;
     };
-    assert.equal(persisted.signed_payload, null, "a proveniência durável continua válida depois de descartar o payload transmitido");
+    assert.equal(persisted.signed_payload, null, "a proveniência durável continua válida após esgotar os envios sem receipt");
     bundlerReceipt = userOpReceipt();
     rpcLogs = [beforeExecutionLog(), userOperationEventLog(observedHash, USER, false)];
+    safeBlock = 4n;
 
-    let state = await ledger.advance(accountId, NOW + 3_021);
+    let state = await ledger.advance(accountId, NOW + 1_000_021);
+    assert.equal(state.balances.walletReserved, "5.00", "uma falha fora do safe não pode estornar, mesmo após limpar os bytes");
+    assert.equal(state.transactions.find(({ id }) => id === operationId)!.txHash, null);
+    safeBlock = 5n;
+    state = await ledger.advance(accountId, NOW + 2_000_021);
     const observed = state.transactions.find(({ id }) => id === operationId)!;
     assert.equal(observed.status, shouldRefund ? "failed" : "unknown");
     assert.equal(observed.txHash, shouldRefund ? BUNDLE_TX : null);
@@ -384,7 +503,7 @@ test.each([
     assert.equal(state.reconciliation.balanced, true);
     if (!shouldRefund) assert.match(observed.failureReason ?? "", /conciliação|reserva/i);
 
-    state = await ledger.advance(accountId, NOW + 6_021);
+    state = await ledger.advance(accountId, NOW + 3_000_021);
     assert.equal(state.balances.walletReserved, shouldRefund ? "0.00" : "5.00");
     assert.equal(state.balances.walletAvailable, shouldRefund ? "10.00" : "5.00", "a observação não pode duplicar estorno");
     assert.equal(state.reconciliation.balanced, true);
@@ -398,6 +517,7 @@ function ledgerFixture() {
     token: TOKEN,
     treasury: { address: TREASURY, prepareTransfer: async () => ({ txHash: TX }) },
     publicClient: {} as never,
+    confirmationClient: {} as never,
     userOperations: { getUserOperationReceipt: async () => receipt },
     verify: async () => verifyResult,
   });
@@ -457,9 +577,8 @@ test("wallet_to_mb: falha RPC não atribuída mantém a reserva em unknown", asy
     failureEvidence: "transaction",
   });
   let state = await ledger.advance(accountId, NOW + 21);
-  assert.equal(state.transactions[0].status, "unknown");
+  assert.equal(state.transactions[0].status, "submitted");
   assert.equal(state.balances.walletReserved, "5.00");
-  assert.match(state.transactions[0].failureReason ?? "", /atribuída|conciliação/i);
 
   // Hash de uma transação revertida de terceiro, com logs coerentes: continua unknown.
   setReceipt(userOpReceipt({ logs: [transferLog(5_000_000n), userOperationEventLog(USER_OP)] }));

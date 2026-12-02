@@ -23,6 +23,7 @@ import type { PersistedOperation } from "../wallet/wallet-provider.ts";
 
 export interface SepoliaConfig {
   rpcUrl: string;
+  confirmationRpcUrl: string;
   /** Chave do bundler Pimlico (somente servidor). Use `pimlicoBundlerUrl()` para montar a URL. */
   pimlicoApiKey: string;
   token: `0x${string}`;
@@ -74,12 +75,20 @@ function validHttpsUrl(value: string | undefined): value is string {
   }
 }
 
+function rpcOrigin(value: string): string {
+  const url = new URL(value);
+  // DNS trailing dots, case, credentials, default ports and paths cannot turn
+  // one upstream origin into two independent confirmation sources.
+  return `${url.hostname.toLowerCase().replace(/\.+$/, "")}:${url.port || "443"}`;
+}
+
 /**
  * Lê e valida a configuração Sepolia. As mensagens de erro citam apenas o nome
  * das variáveis, nunca seus valores.
  */
 export function readSepoliaConfig(env: Readonly<Record<string, string | undefined>> = process.env): SepoliaConfig {
   const rpcUrl = env.ALCHEMY_RPC_URL?.trim();
+  const confirmationRpcUrl = env.CONFIRMATION_RPC_URL?.trim();
   const token = env.MOCK_USDC_ADDRESS?.trim();
   const treasuryAddress = env.TREASURY_ADDRESS?.trim();
   const treasuryPrivateKey = env.TREASURY_PRIVATE_KEY?.trim();
@@ -87,6 +96,10 @@ export function readSepoliaConfig(env: Readonly<Record<string, string | undefine
 
   const errors: string[] = [];
   if (!validHttpsUrl(rpcUrl)) errors.push("ALCHEMY_RPC_URL deve ser uma URL HTTPS válida.");
+  if (!validHttpsUrl(confirmationRpcUrl)) errors.push("CONFIRMATION_RPC_URL deve ser uma URL HTTPS válida.");
+  if (validHttpsUrl(rpcUrl) && validHttpsUrl(confirmationRpcUrl) && rpcOrigin(rpcUrl) === rpcOrigin(confirmationRpcUrl)) {
+    errors.push("CONFIRMATION_RPC_URL deve ter origem distinta de ALCHEMY_RPC_URL.");
+  }
   if (!pimlicoApiKey || !PIMLICO_KEY.test(pimlicoApiKey)) {
     errors.push("PIMLICO_API_KEY deve estar configurada (8 a 256 caracteres [A-Za-z0-9_-]).");
   }
@@ -97,7 +110,7 @@ export function readSepoliaConfig(env: Readonly<Record<string, string | undefine
   if (!keyOk) {
     errors.push("TREASURY_PRIVATE_KEY deve ser 0x seguido de 64 caracteres hexadecimais e não pode ser nula.");
   }
-  if (errors.length > 0 || !rpcUrl || !pimlicoApiKey || !token || !treasuryAddress || !treasuryPrivateKey) {
+  if (errors.length > 0 || !rpcUrl || !confirmationRpcUrl || !pimlicoApiKey || !token || !treasuryAddress || !treasuryPrivateKey) {
     throw new Error(`Configuração Sepolia inválida: ${errors.join(" ")}`);
   }
 
@@ -114,6 +127,7 @@ export function readSepoliaConfig(env: Readonly<Record<string, string | undefine
 
   return {
     rpcUrl,
+    confirmationRpcUrl,
     pimlicoApiKey,
     token: token as `0x${string}`,
     treasuryAddress: derived, // forma checksum
@@ -123,6 +137,7 @@ export function readSepoliaConfig(env: Readonly<Record<string, string | undefine
 
 export function createSepoliaClients(cfg: SepoliaConfig): {
   publicClient: ReceiptReader & PublicClient;
+  confirmationClient: ReceiptReader & PublicClient;
   treasury: TreasurySender;
   userOperations: UserOperationReader;
   initialize(): Promise<void>;
@@ -130,6 +145,9 @@ export function createSepoliaClients(cfg: SepoliaConfig): {
 } {
   const transport = http(cfg.rpcUrl, { retryCount: 0 });
   const publicClient = createPublicClient({ chain: sepolia, transport });
+  const confirmationClient = createPublicClient({
+    chain: sepolia, transport: http(cfg.confirmationRpcUrl, { retryCount: 0 }),
+  });
   const account = privateKeyToAccount(cfg.treasuryPrivateKey);
   const walletClient = createWalletClient({ account, chain: sepolia, transport });
 
@@ -139,6 +157,7 @@ export function createSepoliaClients(cfg: SepoliaConfig): {
       account,
       async signTransfer(args) {
         await initialize();
+        await validateSepolia(publicClient, args.address);
         const simulation = await publicClient.simulateContract({ ...args, account });
         if (!simulation.result) throw new BridgeError("TREASURY_TRANSFER_REJECTED", "O contrato recusou a transferência da tesouraria.", 409);
         const request = await walletClient.prepareTransactionRequest({
@@ -163,7 +182,17 @@ export function createSepoliaClients(cfg: SepoliaConfig): {
 
   let validation: Promise<void> | undefined;
   function initialize() {
-    validation ??= validateSepolia(publicClient, cfg.token).catch((error) => {
+    validation ??= (async () => {
+      let chains: number[];
+      try {
+        chains = await Promise.all([publicClient.getChainId(), confirmationClient.getChainId()]);
+      } catch {
+        throw new BridgeError("SEPOLIA_UNAVAILABLE", "Falha ao verificar as duas fontes Sepolia.", 503);
+      }
+      if (chains.some((chainId) => chainId !== sepolia.id)) {
+        throw new BridgeError("INVALID_SEPOLIA_CONFIG", "As duas fontes RPC devem usar a rede Sepolia.", 503);
+      }
+    })().catch((error) => {
       validation = undefined;
       throw error;
     });
@@ -172,18 +201,22 @@ export function createSepoliaClients(cfg: SepoliaConfig): {
 
   return {
     publicClient: publicClient as ReceiptReader & PublicClient,
+    confirmationClient: confirmationClient as ReceiptReader & PublicClient,
     treasury,
     userOperations,
     initialize,
     async broadcast(operation, signedPayload) {
-      await initialize();
+      if (!validAddress(operation.token ?? undefined)) {
+        throw new BridgeError("INDETERMINATE_TOKEN", "Token da operação indeterminado; requer reconciliação manual.", 409);
+      }
+      await validateSepolia(publicClient, operation.token as Hex);
       if (operation.direction === "mb_to_wallet") {
         const hash = await publicClient.sendRawTransaction({ serializedTransaction: signedPayload as Hex });
-        if (hash.toLowerCase() !== operation.txHash) throw new Error("O RPC retornou um hash diferente da transação assinada.");
+        if (hash.toLowerCase() !== operation.txHash?.toLowerCase()) throw new Error("O RPC retornou um hash diferente da transação assinada.");
       } else {
         const userOperation = JSON.parse(signedPayload) as RpcUserOperation<"0.6">;
         const hash = await bundlerClient.request({ method: "eth_sendUserOperation", params: [userOperation, ENTRY_POINT_V06] });
-        if (hash.toLowerCase() !== operation.userOpHash) throw new Error("O bundler retornou um hash diferente da UserOperation assinada.");
+        if (hash.toLowerCase() !== operation.userOpHash?.toLowerCase()) throw new Error("O bundler retornou um hash diferente da UserOperation assinada.");
       }
     },
   };

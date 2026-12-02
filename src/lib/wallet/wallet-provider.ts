@@ -19,8 +19,12 @@ export interface PersistedOperation {
   ownerAddress: string | null;
   fromAddress: string | null;
   toAddress: string | null;
+  /** Contrato fixado na reserva; legado indeterminado nunca pode transmitir ou liquidar. */
+  token: string | null;
   /** Hash da transação Sepolia: da tesouraria (mb_to_wallet) ou do bundle que incluiu a UserOperation. */
   txHash: string | null;
+  /** Localizador privado de bundle, ainda sem prova independente de liquidação. */
+  candidateTxHash: string | null;
   /** Hash da UserOperation ERC-4337 informada pelo browser (wallet_to_mb). */
   userOpHash: string | null;
   createdAt: number;
@@ -43,15 +47,11 @@ export type SubmitResult =
   /** O usuário precisa assinar a UserOperation no browser e informar o `userOpHash`. */
   | { status: "awaiting_user_signature" };
 
-/**
- * Um hash descoberto durante a observação só atravessa a fronteira após
- * confirmação independente ou falha terminal atribuída. `pending` nunca
- * carrega evidência ainda não verificada.
- */
+/** Somente decisões terminais promovem um hash público; candidatos pending ficam no ledger privado. */
 export type ObservationResult =
   | { status: "confirmed"; txHash?: string }
   | { status: "failed"; reason: string; txHash?: string }
-  | { status: "pending" };
+  | { status: "pending"; candidateTxHash?: string };
 
 /**
  * Fronteira entre o ledger e o transporte (simulado ou Sepolia).

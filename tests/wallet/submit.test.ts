@@ -63,7 +63,7 @@ function fakeChain() {
   let counter = 0;
   const verdicts = new Map<string, Verdict>();
   const userOps = new Map<string, UserOpVerdict>();
-  const prepareTransfer = vi.fn(async (_to: Hex, _units: bigint) => ({ txHash: hash(++counter), signedPayload: undefined as Hex | undefined }));
+  const prepareTransfer = vi.fn(async (_to: Hex, _units: bigint, _token?: Hex) => ({ txHash: hash(++counter), signedPayload: undefined as Hex | undefined }));
   const verify = vi.fn(async (_client: unknown, expected: ExpectedTransfer): Promise<VerificationResult> => {
     const verdict = verdicts.get(expected.txHash) ?? { status: "pending" };
     if (verdict === "throw") throw new Error("HTTP request failed. URL: https://eth-sepolia.g.alchemy.com/v2/SECRET-KEY");
@@ -79,6 +79,7 @@ function fakeChain() {
     token: TOKEN,
     treasury: { address: TREASURY, prepareTransfer },
     publicClient: {} as never,
+    confirmationClient: {} as never,
     userOperations: { getUserOperationReceipt },
     broadcast,
     verify,
@@ -163,7 +164,7 @@ test("mb_to_wallet: tesouraria envia, fica submitted e só credita após verific
   const { ledger, accountId, chain } = fixture();
   let state = await ledger.transfer(accountId, { direction: "mb_to_wallet", amount: "12.50" }, "send-0001", 2_000);
   const tx = state.transactions[0];
-  assert.deepEqual(chain.prepareTransfer.mock.calls, [[USER, 12_500_000n]]);
+  assert.deepEqual(chain.prepareTransfer.mock.calls, [[USER, 12_500_000n, TOKEN]]);
   assert.equal(tx.status, "submitted");
   assert.equal(tx.txHash, hash(1));
   assert.equal(tx.hash, hash(1));
@@ -287,10 +288,9 @@ test("wallet_to_mb: metadados do bundler não substituem a verificação RPC ind
   const byId = new Map(state.transactions.map((tx) => [tx.id, tx]));
   for (const tx of [reverted, stranger, unscoped, wrongEntryPoint]) {
     const current = byId.get(tx.id)!;
-    assert.equal(current.status, "unknown");
+    assert.equal(current.status, "submitted");
     assert.equal(current.settledAt, null);
     assert.equal(current.txHash, null, "hash do bundler não é persistido sem confirmação RPC");
-    assert.match(current.failureReason!, /atribuída.*conciliação/i);
   }
   const verifiedHashes = chain.verify.mock.calls.map((call) => call[1].txHash);
   for (const txHash of [hash(0xb1), hash(0xb2), hash(0xb3), hash(0xb4)]) {
@@ -384,7 +384,7 @@ test("revert direto estorna; evidência negativa AA sem atribuição conserva a 
   const byId = new Map(state.transactions.map((tx) => [tx.id, tx]));
   assert.equal(byId.get(out.id)!.status, "failed");
   assert.equal(byId.get(out.id)!.failureReason, "Transação revertida na rede.");
-  assert.equal(byId.get(back.id)!.status, "unknown");
+  assert.equal(byId.get(back.id)!.status, "submitted");
   assert.equal(byId.get(back.id)!.settledAt, null);
   assert.equal(state.balances.custodialAvailable, "9900.00");
   assert.equal(state.balances.walletAvailable, "93.00");
@@ -605,7 +605,7 @@ test("AUD-002: broadcast recusado limita retransmissões e mantém a reserva em 
   assert.equal(state.reconciliation.balanced, true);
 });
 
-test("AUD-002: broadcast final bem-sucedido limpa o erro e reinicia o contador", async () => {
+test("AUD-002: ACK final não renova orçamento e sem receipt mantém unknown", async () => {
   const { ledger, accountId, chain } = fixture({ signatureTimeoutMs: MINUTE });
   await seedWallet(ledger, accountId, chain);
   const back = (await ledger.transfer(accountId, { direction: "wallet_to_mb", amount: "6" }, "broadcast-success-0001", 4_000)).transactions[0];
@@ -625,13 +625,13 @@ test("AUD-002: broadcast final bem-sucedido limpa o erro e reinicia o contador",
 
   assert.equal(chain.broadcast.mock.calls.length, 3);
   const current = ledger.state(accountId).transactions.find((tx) => tx.id === back.id)!;
-  assert.equal(current.status, "submitted");
-  assert.equal(current.failureReason, null);
+  assert.equal(current.status, "unknown");
+  assert.match(current.failureReason!, /Limite de envios/);
   const persisted = ledger.db.prepare("SELECT broadcast_attempts, signed_payload FROM transfers WHERE id = ?").get(back.id) as {
     broadcast_attempts: number;
     signed_payload: string | null;
   };
-  assert.equal(Number(persisted.broadcast_attempts), 0);
+  assert.equal(Number(persisted.broadcast_attempts), 3);
   assert.equal(persisted.signed_payload, null);
 });
 
@@ -781,7 +781,7 @@ test("vinculação: EOA vem do Privy, smart account é derivada no servidor e am
   // Transferências usam a smart account (não a EOA) como origem/destino.
   const out = (await ledger.transfer(accountId, { direction: "mb_to_wallet", amount: "1" }, "link-0001", 2_000)).transactions[0];
   assert.equal(out.toAddress, USER);
-  assert.deepEqual(chain.prepareTransfer.mock.calls, [[USER, 1_000_000n]]);
+  assert.deepEqual(chain.prepareTransfer.mock.calls, [[USER, 1_000_000n, TOKEN]]);
 
   const second = login(ledger, "segunda@example.com", null);
   assert.throws(() => ledger.linkWallet(second, USER, OTHER_OWNER), code("WALLET_ALREADY_LINKED"));

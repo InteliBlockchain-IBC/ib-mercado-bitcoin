@@ -32,7 +32,9 @@ Os testes mínimos devem cobrir saldo insuficiente, valor inválido, truncamento
 
 Validar no servidor a sessão real e sua associação ao endereço. Permitir apenas `chainId = 11155111`, contrato Mock USDC configurado e os endereços previstos para aquela conta. Antes de aceitar o ambiente, verificar bytecode do token e `decimals() === 6`. Não confiar apenas no hash informado pelo navegador.
 
-Para um crédito, verificar recibo bem-sucedido e evento `Transfer` do contrato correto, com destinatário, remetente e valor esperados. Definir política de confirmações, reversões e expiração com a equipe. A janela de observação não deve apagar a evidência de um envio que possa confirmar mais tarde.
+Confirmação e falha on-chain atribuída exigem concordância exata de dois leitores, `ALCHEMY_RPC_URL` e `CONFIRMATION_RPC_URL`, sobre chain ID, transação, receipt, eventos, cabeça `safe` e bloco canônico do receipt. O bloco precisa estar alcançado pela cabeça acordada; status desconhecido, divergência ou indisponibilidade mantém `pending`. A janela de observação não apaga evidência de um envio que possa confirmar mais tarde. A finalização pode levar minutos, sem bypass para demonstração.
+
+As URLs exigem HTTPS e origens distintas: isso é apenas o mínimo verificável da configuração, não prova independência real. O operador deve escolher provedores operacionalmente independentes. Conluio, comprometimento ou erro comum nas duas fontes continua sendo limite do modelo; dois RPCs não equivalem a um nó próprio verificado.
 
 Um identificador local não tem prova on-chain. No simulador, `hash` e `explorerUrl` ficam nulos; `simulationId` identifica a operação fictícia. Depois da integração real, construir o link somente para a rede Sepolia e para hashes verificados.
 
@@ -55,9 +57,22 @@ Na confirmação, validar simultaneamente rede, contrato, sucesso do receipt, as
 
 ### Limitações conhecidas (reconciliação manual)
 
-Uma operação sem recibo pode permanecer em `unknown` com a reserva mantida. Verifique a rede antes de qualquer ajuste manual. Em bancos Privy antigos, operações abertas sem hash também podem exigir conciliação. UserOperations `wallet_to_mb` assinadas no browser são retransmitidas no máximo três vezes; após o limite, o payload é removido, a reserva continua em `unknown` e a observação passa para uma cadência reduzida.
+Uma operação sem evidência suficiente pode permanecer em `unknown` com reserva mantida. Diferencie:
 
-No fluxo AA, o hash da transação do bundle vem inicialmente do bundler e só é persistido após uma conclusão independente. Um revert dessa transação, sozinho, não prova que ela continha a UserOperation reservada. Destino, calldata, identidades ou eventos divergentes permanecem indeterminados, com a reserva mantida; um `UserOperationEvent` alvo exato com `success: false`, dentro de uma chamada direta `handleOps` suportada, é a exceção terminal apenas para reservas duráveis vinculadas pelo payload assinado. Metadados ou logs fornecidos apenas pelo bundler não confirmam nem estornam. Um RPC malicioso com evidência inteiramente coerente permanece um limite arquitetural de confiança.
+| Situação | Efeito financeiro |
+| --- | --- |
+| Preparação falha comprovadamente antes de qualquer envio | `failed`, estorno único. |
+| Assinatura não recebida no prazo em operação durável comprovadamente pré-envio | `failed`, estorno único; recusar no popup não encerra sozinho a operação. Legado ambíguo mantém reserva para reconciliação manual, mesmo sem hash. |
+| Broadcast possivelmente realizado, ACK ausente, timeout ou receipt inconclusivo | Reserva retida; observar, sem estorno por tempo. |
+| Falha on-chain atribuída à reserva e finalizada nos dois RPCs | `failed`, estorno único. |
+| Legado ambíguo, token indeterminado ou falha AA sem vínculo durável suficiente | Reconciliação manual, reserva retida; não inferir segurança a partir da configuração atual. |
+| `timeout` escolhido no simulador | `failed` com estorno fictício; não representa uma blockchain. |
+
+O token fica fixado em `token_address` desde a reserva e é usado em todos os caminhos de assinatura, preparação, broadcast, observação e autenticação da captura. A migração só recupera token com evidência autenticada correspondente. Sem isso, não há liquidação, estorno ou transmissão automática.
+
+O orçamento AA é de **três tentativas totais vitalícias por payload**, reivindicadas atomicamente antes de enviar. Reinício ou ACK não zeram o contador nem apagam o payload; erro de consulta de receipt não impede uma tentativa ainda elegível. Esgotado o orçamento, os bytes são removidos e resta apenas observação em `unknown`. Legado sem proveniência conhecida do contador não retransmite automaticamente. A política da tesouraria é separada.
+
+No fluxo AA, `candidate_tx_hash` persiste um localizador privado, substituível e consultável mesmo sem histórico ou disponibilidade do bundler. Nunca vai à projeção pública/API/UI. Só uma decisão terminal verificada promove `tx_hash`. Um revert genérico de bundle não atribui falha à reserva; metadados do bundler não confirmam nem estornam. `handleOps` completo e canônico precisa corresponder a todas as operações e eventos ordenados, com segmento alvo exato. Mesmo uma falha AA autêntica só estorna uma reserva com vínculo durável suficiente; token indeterminado continua manual.
 
 ## Prova privada de snapshot
 
@@ -77,8 +92,17 @@ ZK permite verificar essas regras sem conhecer a distribuição dos saldos. Um c
 
 Esta prova não atesta identidade, atualidade, solvência, reservas externas, autenticidade ou completude do histórico. O total fixo não pode ser anunciado como patrimônio ou passivo do Mercado Bitcoin. Um banco adulterado pode conter outros números que satisfaçam as mesmas regras. Recompilar ou trocar a chave exige revisar os pins; aceitar automaticamente os hashes enviados pelo produtor anularia esse controle. A toolchain usa CRS e depende de suas hipóteses criptográficas e de distribuição; o experimento não teve auditoria criptográfica independente.
 
+## Comprovante privado da reserva
+
+A assinatura autentica a captura perante uma chave pública previamente confiada; os commitments protegem a integridade dos dados públicos. A prova ZK verifica a relação privada do circuito: saldo disponível suficiente, passagem exata do valor para a reserva e preservação dos demais compartimentos. O verificador independente exige também o vínculo à referência `expected` recebida por canal confiado antes do certificado, incluindo o contexto da operação. Uma chave ou referência recebida apenas junto do certificado não estabelece confiança.
+
+Isso não prova solvência, reservas bancárias, completude de passivos ou histórico, liquidação/lastro on-chain, identidade econômica, honestidade do servidor antes de assinar ou auditoria formal. Um emissor que controla a chave pode assinar estados fictícios contabilmente coerentes. O comprovante permanece uma atestação histórica da reserva, mesmo que a transferência falhe depois, e não reconstrói capturas ausentes.
+
+Os pins de compatibilidade AppKit são uma restrição explícita de manutenção da integração Privy. Atualizações precisam revisar resolução de dependências e validar autenticação/assinatura; uma auditoria automatizada sem achados não é auditoria formal nem promessa permanente de segurança.
+
+
 ## Persistência local
 
 O banco contém dados de demonstração e fica fora do controle de versão. Reiniciar o servidor preserva os dados. Redefinir a demonstração apaga as operações da conta autenticada, restaura os saldos e desativa sua carteira; a sessão permanece ativa. O controle de reset deve informar esse efeito. SQLite local atende desenvolvimento em uma única instância. Para execução distribuída, substituir por armazenamento compartilhado com transações e restrições equivalentes.
 
-Autenticação de produção, limitação geral de tentativas, envio de e-mail, recuperação de carteira, KYC/AML e auditoria formal não fazem parte desta base. O limite específico de três retransmissões de uma UserOperation não substitui esses controles. O TAP também exclui várias dessas entregas; elas não devem ser anunciadas como implementadas.
+Autenticação de produção, limitação geral de tentativas, envio de e-mail, recuperação de carteira, KYC/AML e auditoria formal não fazem parte desta base. O limite específico de três tentativas totais de broadcast AA não substitui esses controles. O TAP também exclui várias dessas entregas; elas não devem ser anunciadas como implementadas.

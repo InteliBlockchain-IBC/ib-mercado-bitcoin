@@ -101,11 +101,14 @@ Todas são gratuitas. Os segredos ficam **somente** no `.env` / `.env.local`, qu
 | Serviço | O que criar | Variável |
 |---|---|---|
 | [Alchemy](https://www.alchemy.com) | App na rede **Ethereum Sepolia** → copie a URL HTTPS `https://eth-sepolia.g.alchemy.com/v2/<key>` | `ALCHEMY_RPC_URL` |
+| Segundo provedor RPC | Endpoint **Ethereum Sepolia HTTPS**, com origem distinta do RPC A | `CONFIRMATION_RPC_URL` |
 | [Pimlico](https://dashboard.pimlico.io) | API key com **Bundler** habilitado. O paymaster não é usado; o aviso de "sponsorship" do painel não afeta a PoC | `PIMLICO_API_KEY` |
 | [Privy](https://dashboard.privy.io) | App novo → App ID e App Secret. Em *Login methods*, ative **e-mail**; em *Embedded wallets*, ative **Ethereum**; em *Allowed origins*, adicione `http://127.0.0.1:3000` | `PRIVY_APP_ID`, `PRIVY_APP_SECRET` |
 | Carteira da tesouraria | Uma carteira **nova, só para testes**: `cast wallet new` (WSL) ou uma conta nova no MetaMask | `TREASURY_ADDRESS`, `TREASURY_PRIVATE_KEY` |
 
 A chave privada precisa estar no formato `0x` + 64 caracteres hexadecimais. O MetaMask exporta sem o `0x`; acrescente-o.
+
+Escolha provedores operacionalmente independentes para A e confirmação. O validador só exige HTTPS e origens distintas; dois domínios do mesmo operador não demonstram independência. Conluio ou erro comum continua sendo um limite. As duas URLs ficam apenas no servidor.
 
 ### 3.2 Arquivo `.env`
 
@@ -121,6 +124,7 @@ PRIVY_APP_ID=...
 PRIVY_APP_SECRET=...
 PIMLICO_API_KEY=pim_...
 ALCHEMY_RPC_URL=https://eth-sepolia.g.alchemy.com/v2/...
+CONFIRMATION_RPC_URL=https://sepolia.provedor-independente.example/rpc
 TREASURY_ADDRESS=0x...
 TREASURY_PRIVATE_KEY=0x...
 MOCK_USDC_ADDRESS=            # preenchido no passo 3.4
@@ -167,7 +171,7 @@ Para **cunhar mais** num token já implantado, sem criar outro contrato:
 bash scripts/poc/deploy-mock-usdc.sh 5000 0xENDERECO_DO_TOKEN
 ```
 
-> Cunhe pelo menos o saldo custodial inicial da conta demo (**10.000** mUSDC). Senão, um envio MB → wallet maior que o saldo da tesouraria é recusado já na estimativa de gas, antes de ser transmitido, e fica *Falhou* com estorno imediato.
+> Cunhe pelo menos o saldo custodial inicial da conta demo (**10.000** mUSDC). Uma falha comprovada de preparação antes do envio pode estornar; um erro de rede durante ou após broadcast é inconclusivo e não autoriza estorno.
 
 ### 3.5 Diagnóstico on-chain
 
@@ -194,6 +198,12 @@ Em <http://127.0.0.1:3000>:
 5. **Wallet → MB:** transfira, por exemplo, 5,00 e clique em **Assinar no navegador**. A primeira UserOperation também implanta a smart account, por isso gasta mais gas. O status vai de *UserOperation enviada* para *Confirmada*.
 
 A tela se atualiza sozinha por **SSE** (`GET /api/events`) quando o worker do servidor confirma a operação.
+
+Confirmar ou atribuir uma falha on-chain exige que os dois RPCs concordem na evidência e no bloco canônico alcançado pela mesma cabeça `safe`. Reserve minutos, com latência variável, sem promessa de 15–30 segundos ou bypass. O timeout pós-envio conserva a reserva em `unknown`; assinatura não recebida antes do envio e preparação falha pré-envio são casos distintos. `timeout` com estorno é apenas simulado.
+
+O token é fixado por operação; mudar a configuração não redireciona operações antigas. Legado com token indeterminado exige reconciliação manual, sem transmitir, liquidar ou estornar automaticamente. Candidatos de bundle ficam privados até decisão terminal. São três tentativas AA totais vitalícias por payload, não três por reinício ou ACK; legado sem orçamento conhecido só é observado.
+
+O certificado de reserva autentica a captura assinada, protege os dados públicos e prova a relação privada vinculada ao `expected` previamente confiado. Não prova solvência, reservas bancárias, passivos completos, liquidação on-chain, identidade econômica, honestidade do servidor antes de assinar ou auditoria formal.
 
 Verificação com rede (depois do teste no navegador):
 
@@ -242,4 +252,4 @@ tests/                  espelha src/lib (domain, wallet, chain, server)
 data/                   SQLite local (ignorado pelo Git)
 ```
 
-O modo Privy usa `data/bridge-sepolia.sqlite` e verifica a rede, o bytecode e os decimais no boot. Para abrir um banco Privy anterior, configure `MB_DATABASE_PATH` para o arquivo existente. Bancos com dados de ambos os modos exigem reconciliação antes da migração.
+O modo Privy usa `data/bridge-sepolia.sqlite`; as operações on-chain exigem configuração Sepolia válida. Para abrir um banco Privy anterior, configure `MB_DATABASE_PATH` para o arquivo existente e preserve sua identidade de emissor. Dados ambíguos exigem reconciliação manual, não substituição pelo token da configuração atual.

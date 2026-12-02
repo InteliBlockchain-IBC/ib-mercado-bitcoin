@@ -33,9 +33,9 @@ O SQLite fica em `data/bridge.sqlite` no simulado e `data/bridge-sepolia.sqlite`
 
 ## Configuração da PoC Sepolia
 
-O modo padrão é `simulated`. Para a PoC real, defina `WALLET_PROVIDER=privy` e forneça em `.env`/`.env.local` (ou num cofre de segredos) o projeto Privy, RPC Alchemy Sepolia, chave Pimlico, endereço do Mock USDC com seis decimais, tesouraria de teste e fundos Sepolia. O passo a passo, incluindo o deploy do token com `scripts/poc/deploy-mock-usdc.sh` e o `npm run diagnose:sepolia`, está em [docs/reproduzir-localmente.md](docs/reproduzir-localmente.md). `PRIVY_APP_SECRET`, `PIMLICO_API_KEY` e `TREASURY_PRIVATE_KEY` são segredos exclusivamente server-side: não use prefixo `NEXT_PUBLIC_`, não exponha no navegador e não os copie para issues, capturas ou logs.
+O modo padrão é `simulated`. Para a PoC real, defina `WALLET_PROVIDER=privy` e forneça em `.env`/`.env.local` (ou num cofre de segredos) o projeto Privy, RPC Sepolia A (`ALCHEMY_RPC_URL`), segundo RPC (`CONFIRMATION_RPC_URL`), chave Pimlico, endereço do Mock USDC com seis decimais, tesouraria de teste e fundos Sepolia. O passo a passo está em [Reproduzir localmente](docs/reproduzir-localmente.md). Segredos e URLs de infraestrutura são exclusivamente server-side: não use prefixo `NEXT_PUBLIC_`, não os exponha no navegador nem em issues, capturas ou logs.
 
-O modo real deve validar no servidor `chainId` 11155111, bytecode e `decimals()` do token, remetente, destinatário, valor, receipt e evento `Transfer` antes de liquidar qualquer saldo. Um hash devolvido pelo navegador é evidência para observação, nunca confirmação financeira.
+Confirmação e falha on-chain atribuída exigem concordância dos dois leitores sobre transação, receipt, chain ID, eventos e bloco canônico, já alcançado pela mesma cabeça `safe`. Isso pode levar minutos, com latência variável e sem bypass de segurança. URLs HTTPS de origens distintas são apenas o mínimo validado; o operador deve selecionar provedores operacionalmente independentes. Conluio ou erro comum às duas fontes continua sendo um limite. Um hash do navegador ou bundler não confirma saldo.
 
 Depois de preencher o ambiente de teste, execute `npm run preflight:poc`. O comando só verifica presença e formato das variáveis, não mostra segredos e não faz chamadas para Privy, RPC ou bundler. Ele não substitui a verificação on-chain exigida pelo roadmap.
 
@@ -58,6 +58,8 @@ EOA Privy (assina o userOpHash) ─► Coinbase Smart Account (sender) ─► Us
 4. Os estados exibidos são *Aguardando assinatura*, *UserOperation enviada — aguardando bundler/Sepolia*, *Indeterminada — reconsultando*, *Confirmada* e *Falhou*, com link para o explorador quando existir. Um worker no servidor reconcilia as pendências e a interface recebe cada mudança por **SSE** (`GET /api/events`), voltando ao polling só se a conexão cair. A interface nunca marca uma transferência como confirmada por conta própria.
 
 O proxy JSON-RPC exige uma sessão autenticada. Use `POST /api/rpc` para consultas e `POST /api/transfers/{id}/rpc` para registrar uma UserOperation assinada. A `PIMLICO_API_KEY` (obtida em [dashboard.pimlico.io](https://dashboard.pimlico.io)) e a URL do RPC ficam **somente no servidor**; nunca use `NEXT_PUBLIC_` para elas.
+
+O token é fixado na reserva e não muda com a configuração posterior. Legado sem token recuperável exige reconciliação manual, sem liquidação, estorno ou transmissão automática. Candidatos a hash de bundle são privados até uma decisão terminal verificada. O orçamento AA é de **três tentativas totais vitalícias por payload**, reservado atomicamente antes de enviar; reinício e ACK do bundler não o reiniciam. Legado sem orçamento conhecido não retransmite automaticamente.
 
 ## Roteiro para a equipe
 
@@ -93,7 +95,7 @@ npm run zk:reservation:verify -- --certificate certificado.json --trusted-public
 
 O avaliador precisa do código público, dependências e cache público preparados. Não precisa do SQLite, da sessão ou da chave privada. Saídas: 0 aceito; 1 arquivo lido mas inválido, operação divergente ou prova recusada; 2 arquivo/configuração indisponível ou falha operacional. A chave recebida junto do certificado não estabelece confiança.
 
-O comprovante atesta a reserva histórica, inclusive se a operação depois falhar. Não prova liquidação, lastro on-chain ou completude do histórico. Quem controla o emissor e sua chave pode atestar estados fictícios coerentes. Registros sem captura aparecem como indisponíveis, sem reconstrução retroativa. Se só a privada for perdida, mantenha a pública e o binding para verificar capturas existentes; restaure a privada original para novas reservas. `export-public` recupera o arquivo público a partir da privada preservada, sem gerar outra chave.
+O comprovante combina autenticidade da captura assinada por um emissor previamente confiado, integridade dos dados públicos, relação privada do circuito e vínculo à referência `expected` guardada antes do certificado. Atesta a reserva histórica, inclusive se a operação depois falhar; não prova solvência, reservas bancárias, passivos completos, liquidação ou lastro on-chain, identidade econômica, honestidade do servidor antes da assinatura nem auditoria formal. Quem controla o emissor pode assinar estados fictícios coerentes. Registros sem captura ficam indisponíveis, sem reconstrução retroativa. Se só a privada for perdida, preserve a pública e o binding para verificar capturas existentes; restaure a privada original para novas reservas. `export-public` recupera a pública da privada preservada, sem gerar outra chave.
 
 Testes e reconstrução do circuito novo:
 
@@ -207,6 +209,8 @@ npm start
 ```
 
 `npm start` usa a versão gerada por `npm run build`. Os comandos de desenvolvimento e produção escutam em `127.0.0.1` para uso local.
+
+O lockfile inclui pins de compatibilidade AppKit para a integração Privy. São uma restrição de manutenção, não garantia permanente de compatibilidade ou segurança: atualizações exigem revisar os pins e validar autenticação, assinatura ERC-4337 e dependências novamente. Resultados de auditoria valem apenas para a revisão e a data executadas.
 
 Os testes do ledger cobrem reserva, confirmação, estorno, idempotência, precisão e conservação de saldos. Para verificar também as rotas HTTP, mantenha o servidor iniciado por `npm run dev` ou `npm start` e execute em outro terminal:
 
