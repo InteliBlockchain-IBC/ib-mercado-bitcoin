@@ -78,7 +78,7 @@ A recuperação usa a fase salva quando disponível, sem substituir binding, tok
 
 Candidato atual e histórico de candidatos inconclusivos são privados e persistentes. Substituir a dica atual não perde hashes antigos ainda potencialmente válidos; todos são observados antes de depender do bundler, inclusive após reinício/migração. Não integram API/UI. Só decisão terminal verificada publica `tx_hash`. Revert genérico de bundle não atribui falha; metadados/ACK não confirmam nem estornam. `handleOps` completo e canônico deve corresponder a todas as operações/eventos ordenados, com segmento alvo exato. Falha AA só estorna reserva com vínculo durável suficiente; token indeterminado continua manual.
 
-A descoberta extrai o localizador do JSON-RPC bruto sem formatar campos acessórios do bundler e o persiste antes de aguardar leitores; falha na gravação não é ignorada. Protege retomada mesmo se leitores estiverem indisponíveis e o bundler perder depois o histórico, não dicas nunca capturadas. Até evidência comum `safe`, `submitted` e `unknown` são inconclusivos: ledger sem crédito, reserva intacta e sem `settledAt`; saldos externos já podem refletir mineração.
+A observação verifica primeiro candidatos privados retidos, sem depender de resposta do lookup ao bundler para liquidar evidência terminal. Se forem inconclusivos, consulta o bundler: extrai o hash bruto sem formatar campos acessórios e o persiste antes de verificar a nova dica. Erro de gravação propaga; dica nunca capturada não é recuperável por essa política. Até evidência comum `safe`, `submitted`/`unknown` mantêm reserva, sem crédito ou `settledAt`; o saldo externo já pode refletir mineração.
 
 ## Prova privada de snapshot
 

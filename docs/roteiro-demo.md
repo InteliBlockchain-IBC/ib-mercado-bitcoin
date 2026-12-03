@@ -16,7 +16,7 @@ Endereço do Mock USDC (6 decimais): `0xbfc1B31e08B80383717FfB71Fc82a68c06Bb4f7d
 |---|---|---|
 | Configuração offline | `npm run preflight:poc` | Mesmo validador do runtime: segundo RPC explícito, dois HTTPS com origens normalizadas distintas e chave/endereço. Código 0, nenhum valor impresso; sem rede. |
 | Dois leitores, token, tesouraria e bundler | `npm run diagnose:sepolia` | Sepolia, `safe`, cabeça canônica por número e checkpoint comum nos **dois** RPCs, além de token/saldos/EntryPoint; código 0 e todas `PASS`. Somente leitura, não envia. |
-| Ledger × chain | `npm run reconcile:onchain`, mesmo diretório/modo Next e SQLite/token efetivos do servidor | Somente leitura; código 0 sem contas `DIVERGENTE` naquele instante. Não prova liquidação nem autoriza ajustes de saldo. |
+| Ledger × chain | `npm run reconcile:onchain`, mesmo diretório/modo Next e SQLite/token do servidor | Requer binding SQLite `privy` e token não zero; recusa alvo incompatível mesmo vazio, sem migrar. Somente leitura, código 0 sem divergência naquele instante; não prova liquidação nem autoriza ajustes. |
 | ETH da tesouraria | linha de ETH do `diagnose:sepolia` | **≥ 0,02 ETH** (paga o gas de todo envio MB → wallet). |
 | mUSDC da tesouraria | linha de mUSDC do `diagnose:sepolia` | ≥ soma dos valores do sucesso MB → wallet (ex.: 25,00). Veja também a condição da falha MB → wallet (seção 4.2). |
 | Gas da smart account do usuário demo | linha *Gas: … ETH Sepolia* no card da wallet | **≥ 0,005 ETH** na **smart account** (não na EOA). A primeira UserOperation também implanta a conta e custa mais. |
@@ -100,8 +100,8 @@ A retomada da seção 5 configura `POC_SIGNATURE_TIMEOUT_MS=60000` somente para 
 
 **Dizer:**
 - "O navegador assina e registra a UserOperation no endpoint da transferência. O servidor persiste o payload e calcula o hash antes do worker enviar ao bundler; credenciais não saem do servidor."
-- "O bundler só aponta um possível bundle. Candidato atual e histórico inconclusivo ficam privados e persistem após substituição/reinício; todos são observados antes de depender do bundler. Os RPCs precisam concordar no `handleOps` completo e nos eventos ordenados; o `Transfer` pertence ao segmento alvo exato. Só decisão terminal verificada publica o hash."
-- "O servidor verifica o token fixado antes de oferecer assinatura; a prova fica privada. AA reutiliza essa validação durável, ou a faz antes do claim se faltar. Descoberta persiste a dica antes de aguardar RPCs; isso não recupera uma dica jamais capturada."
+- "Candidatos atuais e históricos são privados, persistentes e verificados primeiro. Se houver evidência terminal nos dois RPCs até safe, a decisão não aguarda o lookup ao bundler. Calldata e eventos ordenados devem corresponder à operação exata; só então se publica o hash."
+- "Se os candidatos forem inconclusivos, o bundler pode trazer nova dica: o hash bruto é persistido antes de verificar essa dica, sem formatar campos acessórios. Isso não recupera histórico nunca capturado. O token reservado precisa de validação corroborada antes da assinatura; prova antiga só primária exige revalidação antes do claim."
 - "Sem paymaster: a smart account pagou o gas com ETH de teste — repare no saldo de gas no card."
 
 ### 3.4 Comprovante privado da reserva

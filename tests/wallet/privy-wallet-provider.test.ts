@@ -219,6 +219,17 @@ test("candidate persistence failure stops verification instead of inspecting a v
   assert.equal(verify.mock.calls.length, 0);
 });
 
+test("retained and rediscovered locators are verified once without redundant persistence", async () => {
+  const { provider, verify, getUserOperationReceipt } = makeProvider({ status: "pending" }, userOpReceipt());
+  const persist = vi.fn();
+  assert.deepEqual(await provider.observe(returning({
+    candidateTxHash: BUNDLE_TX, candidateTxHistory: [BUNDLE_TX],
+  }), 1_000, persist), { status: "pending", candidateTxHash: BUNDLE_TX });
+  assert.equal(verify.mock.calls.length, 1);
+  assert.equal(getUserOperationReceipt.mock.calls.length, 1);
+  assert.equal(persist.mock.calls.length, 0);
+});
+
 test("deriveSmartAccountAddress usa a factory Coinbase v1 (EntryPoint v0.6) via eth_call, sem rede real", async () => {
   assert.equal(COINBASE_SMART_ACCOUNT_VERSION, "1");
   assert.equal(ENTRY_POINT_V06.toLowerCase(), "0x5ff137d4b0fdcd49dca30c7cf57e578a026d2789");

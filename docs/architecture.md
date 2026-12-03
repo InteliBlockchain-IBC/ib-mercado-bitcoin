@@ -120,7 +120,7 @@ export interface WalletProvider {
 - `submit` em `mb_to_wallet` prepara a transação assinada; o ledger persiste bytes e hash antes de o worker transmitir. Em `wallet_to_mb`, os dois leitores devem corroborar chain ID, bytecode e seis decimais do token fixado **antes** de oferecer assinatura. Só validação efetivamente corroborada grava proveniência privada reutilizável. Atestação antiga baseada apenas no primário é revalidada antes do claim, sem renovar orçamento; proveniência corroborada sobrevive ao reinício e dispensa leituras redundantes no preflight AA durante indisponibilidade. A política da tesouraria é separada.
 - `observe` em `wallet_to_mb`:
   1. tenta o candidato atual e todo o histórico privado de candidatos inconclusivos persistidos, mesmo sem histórico ou com erro do bundler; o bundler pode indicar um novo candidato, nunca uma conclusão;
-     O hash é extraído da resposta bruta do bundler sem formatar os demais campos do receipt. Uma dica sintaticamente válida é persistida sincronamente pelo callback antes de aguardar os leitores; campo acessório inválido não apaga o localizador. Falha de persistência impede continuar como se a captura fosse durável. Queda antes da descoberta/captura ou desaparecimento prévio do histórico ainda pode exigir conciliação manual.
+     Candidatos já persistidos são verificados antes de depender do lookup ao bundler; se um tiver evidência terminal, a operação não aguarda esse lookup. Só se ainda inconclusiva busca uma nova dica: extrai o hash bruto sem formatar campos acessórios e o persiste sincronamente antes de verificar **essa nova dica**. Candidatos conhecidos não são reverificados nessa rodada. Falha de persistência propaga; histórico nunca descoberto continua podendo exigir conciliação manual.
   2. consulta os dois leitores e exige a concordância e o checkpoint comum `safe` descritos acima, calldata canônico completo de `handleOps` no EntryPoint v0.6, operação de hash/sender esperados e eventos canônicos ordenados correspondentes a todas as operações;
   3. aceita o `Transfer(smartAccount → tesouraria, units)` apenas no segmento exato da operação alvo;
   4. substitui o candidato atual sem perder localizadores anteriores ainda inconclusivos; atual e histórico são privados, sobrevivem a reinício e migrações e não integram API/UI. Só promove `tx_hash` público com confirmação ou falha terminal atribuída. `handleAggregatedOps` permanece indeterminado.
@@ -216,9 +216,9 @@ legado ambíguo ou token irrecuperável ─► unknown / reconciliação manual,
 ### Wallet → MB
 
 1. A API valida sessão, Sepolia, smart account vinculada, valor e `Idempotency-Key`.
-2. Em uma transação SQL: `wallet_cents -= X` e `wallet_reserved += X`; cria `transfer` em `awaiting_user_signature` com `from = smartAccount`, `to = tesouraria` e expõe `signatureRequest`.
+2. Em SQL: `wallet_cents -= X`, `wallet_reserved += X` e registro de preparação. Depois da validação corroborada do token, a operação aguarda assinatura e expõe `signatureRequest`; preparação ainda não é transmissão.
 3. No browser, a EOA embedded assina a UserOperation da smart account com `MockUSDC.transfer(TREASURY_ADDRESS, X * 10_000)`; o browser registra a operação assinada em `POST /api/transfers/{id}/rpc`. O servidor calcula e persiste o `userOpHash` e o reconciliador transmite ao bundler.
-4. O reconciliador verifica candidatos privados nos dois RPCs, independentemente do bundler, exigindo a evidência completa e a finalização `safe` da seção 4.
+4. O reconciliador verifica primeiro candidatos privados nos dois RPCs e pode liquidar sem aguardar o bundler. Se faltarem evidências conclusivas, consulta o bundler e persiste qualquer nova dica antes de verificá-la. Sempre exige a evidência completa e `safe` da seção 4.
 5. Se confirmado: `wallet_reserved -= X` e `custodial_cents += X`; grava `tx_hash`.
 6. Só estorna diante de falha atribuída finalizada ou assinatura não recebida no prazo em operação durável comprovadamente pré-envio. Pós-envio inconclusivo e legado ambíguo, mesmo sem hash, retêm a reserva; o `timeout` com estorno existe apenas no simulador.
 

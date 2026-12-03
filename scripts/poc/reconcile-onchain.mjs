@@ -71,8 +71,8 @@ async function main() {
   try {
     rpcOk = !!rpcUrl && new URL(rpcUrl).protocol === "https:";
   } catch {}
-  if (!rpcOk || !token || !isAddress(token, { strict: false })) {
-    console.log("FAIL  ALCHEMY_RPC_URL (HTTPS) e MOCK_USDC_ADDRESS são obrigatórios.");
+  if (!rpcOk || !token || !isAddress(token, { strict: false }) || /^0x0{40}$/i.test(token)) {
+    console.log("FAIL  ALCHEMY_RPC_URL (HTTPS) e MOCK_USDC_ADDRESS (endereço não nulo) são obrigatórios.");
     return 2;
   }
 
@@ -82,9 +82,15 @@ async function main() {
     return 2;
   }
   const db = new DatabaseSync(dbPath, { readOnly: true });
-  const client = createPublicClient({ chain: sepolia, transport: http(rpcUrl, { retryCount: 2, timeout: 20_000 }) });
 
   try {
+    const hasMode = db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'ledger_mode'").get();
+    const storedMode = hasMode ? db.prepare("SELECT mode FROM ledger_mode WHERE id = 1").get()?.mode : undefined;
+    if (storedMode !== "privy") {
+      console.log("FAIL  SQLite deve estar vinculado a privy em ledger_mode (id=1).");
+      return 2;
+    }
+    const client = createPublicClient({ chain: sepolia, transport: http(rpcUrl, { retryCount: 2, timeout: 20_000 }) });
     const chainId = await client.getChainId();
     if (chainId !== SEPOLIA_CHAIN_ID) {
       console.log(`FAIL  chainId = ${chainId}, esperado ${SEPOLIA_CHAIN_ID}.`);

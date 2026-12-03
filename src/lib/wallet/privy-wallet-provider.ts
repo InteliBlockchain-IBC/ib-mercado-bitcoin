@@ -159,23 +159,6 @@ export class PrivyWalletProvider implements WalletProvider {
       return { status: "pending" };
     }
     const { publicClient, confirmationClient, userOperations, verify = verifyTransfer } = this.deps();
-    let candidate = operation.candidateTxHash;
-    let lookupError: unknown;
-    let found: string | null = null;
-    try {
-      const receipt = await userOperations.getUserOperationReceipt(operation.userOpHash as Hex);
-      if (receipt) {
-        const locator = receipt.receipt?.transactionHash;
-        if (typeof locator === "string" && HASH_32.test(locator)) found = locator.toLowerCase();
-        else lookupError = new Error("Receipt da UserOperation sem hash de transação válido.");
-      }
-    } catch (error) { lookupError = error; }
-    // A captura síncrona precisa terminar antes de qualquer leitura dos dois RPCs.
-    // Falha de persistência propaga: nunca verificar um localizador ainda volátil.
-    if (found) {
-      persistCandidate(found);
-      candidate = found;
-    }
     const inspect = async (txHash: string): Promise<ObservationResult> => {
       try {
         const result = await verify([publicClient, confirmationClient], {
@@ -196,13 +179,31 @@ export class PrivyWalletProvider implements WalletProvider {
       }
       return { status: "pending", candidateTxHash: txHash };
     };
-    const retained = new Set([operation.candidateTxHash, ...(operation.candidateTxHistory ?? []), found]);
+    const retained = new Set([operation.candidateTxHash, ...(operation.candidateTxHistory ?? [])]);
     for (const hash of retained) {
       if (!hash) continue;
       const local = await inspect(hash);
       if (local.status !== "pending") return local;
     }
-    if (lookupError && !candidate) throw lookupError;
+    let candidate = operation.candidateTxHash;
+    let lookupError: unknown;
+    let found: string | null = null;
+    try {
+      const receipt = await userOperations.getUserOperationReceipt(operation.userOpHash as Hex);
+      if (receipt) {
+        const locator = receipt.receipt?.transactionHash;
+        if (typeof locator === "string" && HASH_32.test(locator)) found = locator.toLowerCase();
+        else lookupError = new Error("Receipt da UserOperation sem hash de transação válido.");
+      }
+    } catch (error) { lookupError = error; }
+    if (found && !retained.has(found)) {
+      // Captura síncrona antes dos RPCs; falha de persistência deve propagar.
+      persistCandidate(found);
+      candidate = found;
+      const local = await inspect(found);
+      if (local.status !== "pending") return local;
+    }
+    if (lookupError && !candidate && !operation.candidateTxHistory?.length) throw lookupError;
     return candidate ? { status: "pending", candidateTxHash: candidate } : { status: "pending" };
   }
 

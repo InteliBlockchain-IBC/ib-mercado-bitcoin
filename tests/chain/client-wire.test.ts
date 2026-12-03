@@ -65,9 +65,10 @@ function bloom(logs: readonly Log[]): Hex {
 }
 function wire(success: boolean) {
   const options = {
-    history: true, outage: false, locator: BUNDLE as string,
+    history: true, outage: false, receiptOutage: false, locator: BUNDLE as string,
     ancillary: { actualGasCost: "0xnot-a-quantity" } as Record<string, unknown>,
     beforeEvidence: undefined as (() => void) | undefined,
+    lookup: undefined as (() => Promise<null>) | undefined,
   };
   const calls: { url: string; method: string }[] = [];
   vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -76,6 +77,7 @@ function wire(success: boolean) {
     calls.push({ url, method: request.method });
     let result: unknown;
     if (request.method === "eth_getUserOperationReceipt") {
+      if (options.lookup) await options.lookup();
       result = options.history ? {
         userOpHash: FALSE_HASH, sender: OWNER, success: !success,
         actualGasUsed: "0x1", nonce: "0x0", logs: [],
@@ -87,6 +89,9 @@ function wire(success: boolean) {
         options.beforeEvidence?.();
       }
       if (options.outage && url === config.confirmationRpcUrl) throw new Error("Synthetic confirmation outage");
+      if (options.receiptOutage && url === config.confirmationRpcUrl && request.method === "eth_getTransactionReceipt") {
+        throw new Error("Synthetic confirmation receipt outage");
+      }
       if (request.method === "eth_chainId") result = "0xaa36a7";
       else if (request.method === "eth_getCode") result = "0x60";
       else if (request.method === "eth_call") result = encodeAbiParameters([{ type: "uint8" }], [6]);
@@ -143,7 +148,8 @@ function operation(): PersistedOperation {
 afterEach(() => { vi.unstubAllGlobals(); vi.unstubAllEnvs(); });
 
 describe("raw bundler locators through createSepoliaClients", () => {
-  it.each([true, false])("retains a malformed ancillary receipt privately across restart and history loss, success=%s", async success => {
+  it.each([true, false].flatMap(success => [false, true].map(archived => ({ success, archived }))))(
+    "settles retained evidence across restart without a never-resolving lookup, success=$success archived=$archived", async ({ success, archived }) => {
     const dir = mkdtempSync(join(tmpdir(), "chain-wire-"));
     vi.stubEnv("HOME", dir);
     const path = join(dir, "ledger.sqlite");
@@ -173,17 +179,43 @@ describe("raw bundler locators through createSepoliaClients", () => {
       expect(pending.transactions.find(tx => tx.id === awaiting.id)).toMatchObject({ txHash: null, settledAt: null });
       expect(pending.balances.walletReserved).toBe("1.00");
       expect(ledger.db.prepare("SELECT candidate_tx_hash FROM transfers WHERE id=?").get(awaiting.id)!.candidate_tx_hash).toBe(BUNDLE);
+      if (archived) {
+        ledger.db.prepare("INSERT INTO transfer_candidates(transfer_id, tx_hash) VALUES (?, ?)").run(awaiting.id, BUNDLE);
+        ledger.db.prepare("UPDATE transfers SET candidate_tx_hash=? WHERE id=?").run(FALSE_HASH, awaiting.id);
+      }
       ledger.close(); ledger = undefined;
       options.history = false;
       options.outage = false;
       options.beforeEvidence = undefined;
+      const lookup = vi.fn(() => new Promise<null>(() => {}));
+      options.lookup = lookup;
       ledger = syntheticLedger(path, provider());
       const settled = await ledger.advance(account, NOW + 10_000);
       expect(settled.transactions.find(tx => tx.id === awaiting.id)).toMatchObject({ status: success ? "confirmed" : "failed", txHash: BUNDLE });
       expect(settled.balances.walletReserved).toBe("0.00");
       expect(settled.balances.walletAvailable).toBe(success ? "0.00" : "1.00");
       expect(settled.reconciliation.balanced).toBe(true);
+      expect(lookup).not.toHaveBeenCalled();
     } finally { ledger?.close(); rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it.each([true, false])("retained evidence without dual quorum stays private until a deferred lookup completes, success=%s", async success => {
+    const { options, calls } = wire(success);
+    options.receiptOutage = true;
+    const { promise: deferred, resolve: release } = Promise.withResolvers<null>();
+    const { promise: lookupStarted, resolve: reachedLookup } = Promise.withResolvers<void>();
+    options.lookup = () => { reachedLookup(); return deferred; };
+    options.history = false;
+    const persist = vi.fn();
+    const observing = provider().observe({ ...operation(), candidateTxHash: BUNDLE }, NOW, persist);
+    try {
+      await lookupStarted;
+      expect(calls.some(call => call.url === config.rpcUrl && call.method === "eth_getTransactionReceipt")).toBe(true);
+    } finally { release(null); }
+    const result = await observing;
+    expect(result).toEqual({ status: "pending", candidateTxHash: BUNDLE });
+    expect(result).not.toHaveProperty("txHash");
+    expect(persist).not.toHaveBeenCalled();
   });
 
   it.each([

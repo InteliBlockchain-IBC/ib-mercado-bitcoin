@@ -241,7 +241,7 @@ npm run test:integration   # somente leitura por padrão; POC_INTEGRATION_WRITE=
 NODE_ENV=development npm run reconcile:onchain  # para next dev; production para next start
 ```
 
-Reconciliação exige `NODE_ENV` explícito e `WALLET_PROVIDER=privy`. Execute no mesmo diretório e modo do servidor: shell e precedência Next por modo selecionam RPC/token e `MB_DATABASE_PATH` (ou `data/bridge-sepolia.sqlite`, relativo ao diretório corrente). Banco ausente/configuração inválida: código 2; divergência: 1; confronto consistente: 0. Não exige chave privada nem modifica o SQLite. Código 0 não prova liquidação/solvência; não ajuste saldos por divergência transitória.
+Reconciliação exige `NODE_ENV` explícito, `WALLET_PROVIDER=privy`, SQLite já inicializado com binding `privy` e token não zero. Use diretório/modo do servidor: precedência Next seleciona RPC/token e `MB_DATABASE_PATH` (ou `data/bridge-sepolia.sqlite`, relativo ao diretório corrente). Binding ausente, outro modo, alvo ausente ou configuração inválida retornam 2, mesmo sem contas. Não exige chave privada, migra ou modifica o banco. Divergência: 1; confronto consistente: 0, sem provar liquidação/solvência ou autorizar ajustes de saldo.
 
 No PowerShell, para um servidor iniciado por `npm run dev`:
 

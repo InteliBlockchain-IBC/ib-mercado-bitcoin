@@ -237,7 +237,7 @@ npm run test:integration   # suíte contra a Sepolia; somente leitura por padrã
 NODE_ENV=development npm run reconcile:onchain  # para next dev; use production para next start
 ```
 
-A reconciliação deve selecionar o SQLite e o token efetivos da aplicação, no mesmo diretório e modo Next. Um código 0 é só o confronto daquele alvo naquele instante: não prova finality, solvência ou liquidação, e divergência transitória não autoriza ajuste manual de saldos.
+A reconciliação seleciona SQLite/token no mesmo diretório e modo Next da aplicação. Exige banco já inicializado com binding `privy` e endereço de token não zero, mesmo sem contas; recusa outro modo ou binding ausente e nunca migra o arquivo. Código 0 é só comparação daquele alvo naquele instante: não prova finality, solvência ou liquidação e não autoriza ajustes manuais.
 
 ## Integração
 

@@ -514,12 +514,16 @@ test.each(["primary", "secondary"] as const)("discovery survives %s outage after
   assert.equal(state.balances.walletReserved, "0.00");
 });
 
-test("restart during verification retains newly discovered and replaced locators before any await", async () => {
+test("restart during new-candidate verification retains discovered and replaced locators", async () => {
   const f = fixture(); const { tx } = await f.queued();
   f.ledger.db.prepare("UPDATE transfers SET candidate_tx_hash=? WHERE id=?").run(FALSE, tx.id);
   f.getReceipt.mockResolvedValue(receipt(CANDIDATE));
   const entered = Promise.withResolvers<void>(), verification = Promise.withResolvers<VerificationResult>();
-  f.verify.mockImplementationOnce(() => { entered.resolve(); return verification.promise; });
+  f.verify.mockImplementation(async (_readers, expected) => {
+    if (expected.txHash === FALSE) return { status: "pending" };
+    entered.resolve();
+    return verification.promise;
+  });
   const advancing = f.ledger.reconcileAll(NOW + 500);
   await entered.promise;
   const persisted = f.ledger.db.prepare("SELECT candidate_tx_hash FROM transfers WHERE id=?").get(tx.id)!;
@@ -530,7 +534,7 @@ test("restart during verification retains newly discovered and replaced locators
     ? { status: "confirmed", blockNumber: 1n } : { status: "pending" });
   verification.resolve({ status: "pending" });
   await advancing;
-  assert.equal(persisted.candidate_tx_hash, CANDIDATE, "capture must precede verification, not its eventual return");
+  assert.equal(persisted.candidate_tx_hash, CANDIDATE, "capture must precede verification of the new candidate, not its eventual return");
   assert.deepEqual(history, [FALSE]);
   const state = await f.ledger.advance(f.id, NOW + 500);
   assert.equal(state.transactions.find(t => t.id === tx.id)!.txHash, CANDIDATE);
