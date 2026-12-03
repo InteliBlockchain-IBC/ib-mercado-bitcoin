@@ -30,6 +30,11 @@ export function runPreflight(env = process.env) {
 }
 
 if (isMainScript(import.meta.url)) {
-  loadEnvFiles();
-  if (!runPreflight()) process.exitCode = 1;
+  try {
+    loadEnvFiles();
+    if (!runPreflight()) process.exitCode = 1;
+  } catch {
+    console.error("Falha ao carregar configuração de ambiente; nenhum valor foi exibido.");
+    process.exitCode = 1;
+  }
 }

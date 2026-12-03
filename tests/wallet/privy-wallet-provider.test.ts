@@ -22,10 +22,12 @@ const OWNER = getAddress(`0x${"0c".repeat(20)}`);
 const TX = `0x${"cd".repeat(32)}` as Hex;
 const USER_OP = `0x${"ee".repeat(32)}` as Hex;
 const BUNDLE_TX = `0x${"bb".repeat(32)}` as Hex;
+const discoveredCandidates: string[] = [];
 
 afterEach(() => {
   vi.restoreAllMocks();
   vi.unstubAllEnvs();
+  discoveredCandidates.length = 0;
 });
 
 function blockNetwork() {
@@ -129,7 +131,7 @@ test("indeterminate token needs neither provider configuration nor a signing key
   const provider = new PrivyWalletProvider(load);
   const op = operation({ direction: "wallet_to_mb", status: "awaiting_user_signature", token: null });
   assert.equal(provider.signatureRequest(op), null);
-  assert.deepEqual(await provider.observe(op), { status: "pending" });
+  assert.deepEqual(await provider.observe(op, 1_000, hash => discoveredCandidates.push(hash)), { status: "pending" });
   await assert.rejects(() => provider.broadcast(op, "0x1234"), /conciliação manual/);
   await assert.rejects(() => provider.submit(op), /conciliação manual/);
   assert.equal(load.mock.calls.length, 0);
@@ -142,15 +144,17 @@ const returning = (overrides: Partial<PersistedOperation> = {}) => operation({
 test("wallet_to_mb: bundler descobre o bundle e o receipt RPC decide", async () => {
   // Sem userOpHash ou sem receipt: pending, sem verificação.
   const none = makeProvider();
-  assert.deepEqual(await none.provider.observe(returning({ userOpHash: null })), { status: "pending" });
+  assert.deepEqual(await none.provider.observe(returning({ userOpHash: null }), 1_000, hash => discoveredCandidates.push(hash)), { status: "pending" });
   assert.equal(none.getUserOperationReceipt.mock.calls.length, 0);
-  assert.deepEqual(await none.provider.observe(returning()), { status: "pending" });
+  assert.deepEqual(await none.provider.observe(returning(), 1_000, hash => discoveredCandidates.push(hash)), { status: "pending" });
   assert.deepEqual(none.getUserOperationReceipt.mock.calls, [[USER_OP]]);
   assert.equal(none.verify.mock.calls.length, 0);
 
   // Teste de orquestração: `verify` é injetado; o vínculo real evento/segmento vive em privy-observation.
   const ok = makeProvider({ status: "confirmed", blockNumber: 5n }, userOpReceipt());
-  assert.deepEqual(await ok.provider.observe(returning()), { status: "confirmed", txHash: BUNDLE_TX });
+  assert.deepEqual(await ok.provider.observe(returning(), 1_000, hash => discoveredCandidates.push(hash)), { status: "confirmed", txHash: BUNDLE_TX });
+  const expectedCandidates: string[] = [BUNDLE_TX];
+  assert.deepEqual(discoveredCandidates, expectedCandidates);
   assert.deepEqual(ok.verify.mock.calls[0][1], {
     txHash: BUNDLE_TX,
     token: TOKEN,
@@ -173,13 +177,13 @@ test("wallet_to_mb: bundler descobre o bundle e o receipt RPC decide", async () 
     untrustedBundlerMetadata,
   );
   assert.deepEqual(
-    await confirmedByRpc.provider.observe(returning()),
+    await confirmedByRpc.provider.observe(returning(), 1_000, hash => discoveredCandidates.push(hash)),
     { status: "confirmed", txHash: BUNDLE_TX },
     "metadados do bundler não substituem o receipt RPC vinculado ao EntryPoint",
   );
 
   const pendingRpc = makeProvider({ status: "pending" }, untrustedBundlerMetadata);
-  assert.deepEqual(await pendingRpc.provider.observe(returning()), { status: "pending", candidateTxHash: BUNDLE_TX });
+  assert.deepEqual(await pendingRpc.provider.observe(returning(), 1_000, hash => discoveredCandidates.push(hash)), { status: "pending", candidateTxHash: BUNDLE_TX });
 
   const failedRpc = makeProvider(
     {
@@ -189,22 +193,30 @@ test("wallet_to_mb: bundler descobre o bundle e o receipt RPC decide", async () 
     },
     userOpReceipt(),
   );
-  assert.deepEqual(await failedRpc.provider.observe(returning()), {
+  assert.deepEqual(await failedRpc.provider.observe(returning(), 1_000, hash => discoveredCandidates.push(hash)), {
     status: "failed",
     reason: "UserOperation revertida pelo EntryPoint.",
     txHash: BUNDLE_TX,
   });
 
   await assert.rejects(
-    () => makeProvider(undefined, new Error("bundler fora do ar")).provider.observe(returning()),
+    () => makeProvider(undefined, new Error("bundler fora do ar")).provider.observe(returning(), 1_000, hash => discoveredCandidates.push(hash)),
     /bundler fora do ar/,
   );
   await assert.rejects(
     () => makeProvider(undefined, userOpReceipt({
       receipt: { transactionHash: "0x123" as Hex, blockNumber: 5n },
-    })).provider.observe(returning()),
+    })).provider.observe(returning(), 1_000, hash => discoveredCandidates.push(hash)),
     /hash de transação válido/,
   );
+});
+
+test("candidate persistence failure stops verification instead of inspecting a volatile locator", async () => {
+  const { provider, verify } = makeProvider({ status: "confirmed", blockNumber: 5n }, userOpReceipt());
+  await assert.rejects(() => provider.observe(returning(), 1_000, () => {
+    throw new Error("synthetic durable capture failure");
+  }), /durable capture failure/);
+  assert.equal(verify.mock.calls.length, 0);
 });
 
 test("deriveSmartAccountAddress usa a factory Coinbase v1 (EntryPoint v0.6) via eth_call, sem rede real", async () => {
@@ -235,7 +247,7 @@ test("deriveSmartAccountAddress usa a factory Coinbase v1 (EntryPoint v0.6) via 
 
 test("observe verifica token, origem, destino, valor e chainId persistidos", async () => {
   const { provider, verify } = makeProvider();
-  assert.deepEqual(await provider.observe(operation()), { status: "confirmed" });
+  assert.deepEqual(await provider.observe(operation(), 1_000, hash => discoveredCandidates.push(hash)), { status: "confirmed" });
   assert.deepEqual(verify.mock.calls[0][1], { txHash: TX, token: TOKEN, from: TREASURY, to: USER, units: 12_500_000n, chainId: 11155111 });
 });
 
@@ -245,13 +257,13 @@ test("observe mapeia failed/pending e propaga erro transitório", async () => {
       status: "failed",
       reason: "revertida",
       failureEvidence: "transaction",
-    }).provider.observe(operation()),
+    }).provider.observe(operation(), 1_000, hash => discoveredCandidates.push(hash)),
     { status: "failed", reason: "revertida" },
   );
-  assert.deepEqual(await makeProvider({ status: "pending" }).provider.observe(operation()), { status: "pending" });
-  await assert.rejects(() => makeProvider(new Error("RPC fora do ar")).provider.observe(operation()), /RPC fora do ar/);
+  assert.deepEqual(await makeProvider({ status: "pending" }).provider.observe(operation(), 1_000, hash => discoveredCandidates.push(hash)), { status: "pending" });
+  await assert.rejects(() => makeProvider(new Error("RPC fora do ar")).provider.observe(operation(), 1_000, hash => discoveredCandidates.push(hash)), /RPC fora do ar/);
   const { provider, verify } = makeProvider();
-  assert.deepEqual(await provider.observe(operation({ txHash: null })), { status: "pending" });
+  assert.deepEqual(await provider.observe(operation({ txHash: null }), 1_000, hash => discoveredCandidates.push(hash)), { status: "pending" });
   assert.equal(verify.mock.calls.length, 0);
 });
 

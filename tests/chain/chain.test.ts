@@ -400,7 +400,7 @@ describe("readSepoliaConfig", () => {
       expect(sent[0].params[0]).toEqual(direction === "mb_to_wallet" ? payload : JSON.parse(payload));
       expect(calls.some(({ url }) => url === env.CONFIRMATION_RPC_URL)).toBe(false);
       expect(calls.filter((call) => call.method === "eth_getCode").map((call) => call.params[0]))
-        .toEqual(direction === "mb_to_wallet" ? [OTHER_TOKEN] : []);
+        .toEqual([OTHER_TOKEN]);
     } finally {
       vi.unstubAllGlobals();
     }
@@ -421,7 +421,7 @@ describe("readSepoliaConfig", () => {
       const sendMethod = direction === "mb_to_wallet" ? "eth_sendRawTransaction" : "eth_sendUserOperation";
       expect(calls.filter(({ method }) => method === sendMethod)).toHaveLength(1);
       expect(calls.filter(({ method }) => method === "eth_getCode").map(({ params }) => params[0]))
-        .toEqual(direction === "mb_to_wallet" ? [OTHER_TOKEN] : []);
+        .toEqual([OTHER_TOKEN]);
       await expect(clients.preflightBroadcast({ ...persisted, token: null }, payload))
         .rejects.toMatchObject({ code: "INDETERMINATE_TOKEN" });
       if (direction === "mb_to_wallet") {
@@ -446,11 +446,27 @@ describe("readSepoliaConfig", () => {
     }
   });
 
+  it("autentica o token fixado antes de admitir AA histórica e só atesta sucesso real", async () => {
+    const calls = stubSepoliaRpc();
+    try {
+      const clients = createSepoliaClients(readSepoliaConfig(env));
+      const persisted = { ...operation, direction: "wallet_to_mb" as const };
+      await expect(clients.validateTokenContract(OTHER_TOKEN)).resolves.toBeUndefined();
+      await expect(clients.validateTokenContract(TOKEN)).rejects.toMatchObject({ code: "INVALID_SEPOLIA_CONFIG" });
+      await expect(clients.preflightBroadcast(persisted, "{}")).resolves.toEqual({ tokenValidated: true });
+      await expect(clients.preflightBroadcast({ ...persisted, token: TOKEN }, "{}"))
+        .rejects.toMatchObject({ code: "INVALID_SEPOLIA_CONFIG" });
+      expect(calls.some(({ method }) => method === "eth_sendUserOperation")).toBe(false);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("envia AA validada na admissão sem repetir leituras primárias após a claim", async () => {
     const calls = stubSepoliaRpc({ primaryCheckDown: true });
     try {
       const clients = createSepoliaClients(readSepoliaConfig(env));
-      const persisted = { ...operation, direction: "wallet_to_mb" as const, userOpHash: HASH };
+      const persisted = { ...operation, direction: "wallet_to_mb" as const, userOpHash: HASH, tokenValidated: true };
       const payload = JSON.stringify({ sender: FROM });
       await expect(clients.preflightBroadcast(persisted, payload)).resolves.toBeUndefined();
       await expect(clients.broadcast(persisted, payload)).resolves.toBeUndefined();
@@ -492,7 +508,7 @@ describe("readSepoliaConfig", () => {
   });
 
   it("rejeita variáveis ausentes ou malformadas", () => {
-    expect(() => readSepoliaConfig({})).toThrow(/ALCHEMY_RPC_URL.*PIMLICO_API_KEY.*MOCK_USDC_ADDRESS.*TREASURY_ADDRESS.*TREASURY_PRIVATE_KEY/);
+    expect(() => readSepoliaConfig({})).toThrow(/ALCHEMY_RPC_URL.*CONFIRMATION_RPC_URL/);
     expect(() => readSepoliaConfig({ ...env, PIMLICO_API_KEY: "bad key!" })).toThrow(/PIMLICO_API_KEY/);
     try {
       readSepoliaConfig({ ...env, PIMLICO_API_KEY: "a b" });

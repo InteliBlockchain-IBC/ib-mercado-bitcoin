@@ -23,7 +23,7 @@ import type {
 import type { Direction, SignatureRequest } from "../domain/contracts.ts";
 import { BridgeError } from "../domain/money.ts";
 import { registerPrivyFactory, SEPOLIA_CHAIN_ID } from "./wallet-provider.ts";
-import type { ObservationResult, PersistedOperation, SubmitResult, TransferRoute, WalletProvider } from "./wallet-provider.ts";
+import type { BroadcastPreflightResult, ObservationResult, PersistedOperation, SubmitResult, TransferRoute, WalletProvider } from "./wallet-provider.ts";
 
 type Hex = `0x${string}`;
 const HASH_32 = /^0x[0-9a-fA-F]{64}$/;
@@ -40,7 +40,8 @@ export interface PrivyProviderDeps {
   /** Bundler (Pimlico): `eth_getUserOperationReceipt`. */
   userOperations: UserOperationReader;
   initialize?: () => Promise<void>;
-  preflightBroadcast?: (operation: PersistedOperation, signedPayload: string) => Promise<void>;
+  validateTokenContract?: (token: Hex) => Promise<void>;
+  preflightBroadcast?: (operation: PersistedOperation, signedPayload: string) => Promise<BroadcastPreflightResult>;
   broadcast?: (operation: PersistedOperation, signedPayload: string) => Promise<void>;
   /** Injetável em testes; padrão: `verifyTransfer` do módulo chain. */
   verify?: VerifyTransfer;
@@ -83,15 +84,11 @@ export class PrivyWalletProvider implements WalletProvider {
     );
   }
 
-  async initialize(): Promise<void> {
-    await this.deps().initialize?.();
-  }
-
-  async preflightBroadcast(operation: PersistedOperation, signedPayload: string): Promise<void> {
+  async preflightBroadcast(operation: PersistedOperation, signedPayload: string): Promise<BroadcastPreflightResult> {
     if (!operation.token) throw new BridgeError("INVALID_OPERATION", "Operação sem contrato autenticado. A reserva exige conciliação manual.", 409);
     const deps = this.deps();
     if (!deps.broadcast) throw new Error("Transmissão Sepolia indisponível.");
-    await deps.preflightBroadcast?.(operation, signedPayload);
+    return deps.preflightBroadcast?.(operation, signedPayload);
   }
 
   async broadcast(operation: PersistedOperation, signedPayload: string): Promise<void> {
@@ -115,7 +112,13 @@ export class PrivyWalletProvider implements WalletProvider {
 
   async submit(operation: PersistedOperation): Promise<SubmitResult> {
     if (!operation.token) throw new BridgeError("INVALID_OPERATION", "Operação sem contrato autenticado. A reserva exige conciliação manual.", 409);
-    if (operation.direction === "wallet_to_mb") return { status: "awaiting_user_signature" };
+    if (operation.direction === "wallet_to_mb") {
+      const deps = this.deps();
+      await deps.initialize?.();
+      if (!deps.validateTokenContract) return { status: "awaiting_user_signature" };
+      await deps.validateTokenContract(operation.token as Hex);
+      return { status: "awaiting_user_signature", tokenValidated: true };
+    }
     const { treasury } = this.deps();
     if (!operation.toAddress || operation.amountUnits === null) {
       throw new BridgeError("INVALID_OPERATION", "Operação sem destino ou valor on-chain persistido.", 500);
@@ -124,10 +127,9 @@ export class PrivyWalletProvider implements WalletProvider {
     return { status: "submitted", txHash: txHash.toLowerCase(), ...(signedPayload && { signedPayload }) };
   }
 
-  async observe(operation: PersistedOperation): Promise<ObservationResult> {
+  async observe(operation: PersistedOperation, _now: number, persistCandidate: (txHash: string) => void): Promise<ObservationResult> {
     if (!operation.token) return { status: "pending" };
-    await this.initialize();
-    if (operation.direction === "wallet_to_mb") return this.observeUserOperation(operation);
+    if (operation.direction === "wallet_to_mb") return this.observeUserOperation(operation, persistCandidate);
     // Sem hash não há o que verificar; a regra de expiração do ledger decide o desfecho.
     if (!operation.txHash || !operation.fromAddress || !operation.toAddress || operation.amountUnits === null) {
       return { status: "pending" };
@@ -152,11 +154,28 @@ export class PrivyWalletProvider implements WalletProvider {
    * confirmação também exige um único Transfer no segmento da operação alvo.
    * Resultados negativos sem esse vínculo mantêm a reserva em `unknown`.
    */
-  private async observeUserOperation(operation: PersistedOperation): Promise<ObservationResult> {
+  private async observeUserOperation(operation: PersistedOperation, persistCandidate: (txHash: string) => void): Promise<ObservationResult> {
     if (!operation.token || !operation.userOpHash || !operation.fromAddress || !operation.toAddress || operation.amountUnits === null) {
       return { status: "pending" };
     }
     const { publicClient, confirmationClient, userOperations, verify = verifyTransfer } = this.deps();
+    let candidate = operation.candidateTxHash;
+    let lookupError: unknown;
+    let found: string | null = null;
+    try {
+      const receipt = await userOperations.getUserOperationReceipt(operation.userOpHash as Hex);
+      if (receipt) {
+        const locator = receipt.receipt?.transactionHash;
+        if (typeof locator === "string" && HASH_32.test(locator)) found = locator.toLowerCase();
+        else lookupError = new Error("Receipt da UserOperation sem hash de transação válido.");
+      }
+    } catch (error) { lookupError = error; }
+    // A captura síncrona precisa terminar antes de qualquer leitura dos dois RPCs.
+    // Falha de persistência propaga: nunca verificar um localizador ainda volátil.
+    if (found) {
+      persistCandidate(found);
+      candidate = found;
+    }
     const inspect = async (txHash: string): Promise<ObservationResult> => {
       try {
         const result = await verify([publicClient, confirmationClient], {
@@ -177,29 +196,13 @@ export class PrivyWalletProvider implements WalletProvider {
       }
       return { status: "pending", candidateTxHash: txHash };
     };
-    let candidate = operation.candidateTxHash;
-    const retained = new Set([candidate, ...(operation.candidateTxHistory ?? [])]);
+    const retained = new Set([operation.candidateTxHash, ...(operation.candidateTxHistory ?? []), found]);
     for (const hash of retained) {
       if (!hash) continue;
       const local = await inspect(hash);
       if (local.status !== "pending") return local;
     }
-    let receipt;
-    try {
-      receipt = await userOperations.getUserOperationReceipt(operation.userOpHash as Hex);
-    } catch (error) {
-      if (!candidate) throw error;
-      return { status: "pending", candidateTxHash: candidate };
-    }
-    if (receipt) {
-      const found = receipt.receipt?.transactionHash;
-      if (typeof found !== "string" || !HASH_32.test(found)) {
-        if (!candidate) throw new Error("Receipt da UserOperation sem hash de transação válido.");
-      } else if (found.toLowerCase() !== candidate) {
-        candidate = found.toLowerCase();
-        return inspect(candidate);
-      }
-    }
+    if (lookupError && !candidate) throw lookupError;
     return candidate ? { status: "pending", candidateTxHash: candidate } : { status: "pending" };
   }
 

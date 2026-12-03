@@ -1,8 +1,7 @@
 // Utilitários da suíte de integração Sepolia (rede real). Nunca imprime valores de variáveis:
 // ALCHEMY_RPC_URL, CONFIRMATION_RPC_URL e a URL do Pimlico podem embutir chaves de API.
-import { createPublicClient, custom, decodeEventLog, http, isAddressEqual, parseAbiItem, type PublicClient } from "viem";
-import { sepolia } from "viem/chains";
-import { mockUsdcAbi } from "../../src/lib/chain/index.ts";
+import { custom, decodeEventLog, http, isAddressEqual, parseAbiItem, type PublicClient } from "viem";
+import { createConfirmationClient, mockUsdcAbi, readConfirmationRpcConfig } from "../../src/lib/chain/index.ts";
 
 type Hex = `0x${string}`;
 
@@ -40,7 +39,9 @@ function scrubbedError(error: unknown): Error {
 }
 
 export function sepoliaPublicClient(rpcVariable: "ALCHEMY_RPC_URL" | "CONFIRMATION_RPC_URL" = "ALCHEMY_RPC_URL"): PublicClient {
-  const inner = http(env(rpcVariable), { retryCount: 2, timeout: 20_000 })({ chain: sepolia, retryCount: 2 });
+  const config = readConfirmationRpcConfig(process.env);
+  const rpcUrl = rpcVariable === "ALCHEMY_RPC_URL" ? config.rpcUrl : config.confirmationRpcUrl;
+  const inner = http(rpcUrl, { retryCount: 2, timeout: 20_000 })({ retryCount: 2 });
   const transport = custom({
     async request(args: { method: string; params?: unknown }) {
       try {
@@ -50,7 +51,7 @@ export function sepoliaPublicClient(rpcVariable: "ALCHEMY_RPC_URL" | "CONFIRMATI
       }
     },
   }, { retryCount: 0 }); // o transporte interno já faz as novas tentativas
-  return createPublicClient({ chain: sepolia, transport });
+  return createConfirmationClient(rpcUrl, transport);
 }
 
 /** Mensagem de erro segura (somente o tipo), para não vazar URLs com chave em asserts. */

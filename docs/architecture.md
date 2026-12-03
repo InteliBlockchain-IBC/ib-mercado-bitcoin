@@ -110,16 +110,17 @@ export interface WalletProvider {
   activate(accountId: string): string | Promise<string>;      // só simulado
   route(direction, walletAddress, amountCents): TransferRoute; // fixa token/from/to/unidades na reserva
   submit(operation, now): SubmitResult | Promise<SubmitResult>;
-  preflightBroadcast?(operation, signedPayload): Promise<void>; // só leitura, antes do claim
+  preflightBroadcast?(operation, signedPayload): Promise<{ tokenValidated: true } | void>; // leitura antes do claim
   broadcast?(operation, signedPayload): Promise<void>; // efeito externo, só depois do claim
-  observe(operation, now): ObservationResult | Promise<ObservationResult>; // lança em erro transitório
+  observe(operation, now, persistCandidate: (txHash: string) => void): ObservationResult | Promise<ObservationResult>;
   signatureRequest(operation): SignatureRequest | null;
 }
 ```
 
-- `submit` em `mb_to_wallet` prepara a transação assinada; o ledger persiste bytes e hash antes de o worker transmitir. Em `wallet_to_mb`, pede a assinatura no navegador.
+- `submit` em `mb_to_wallet` prepara a transação assinada; o ledger persiste bytes e hash antes de o worker transmitir. Em `wallet_to_mb`, a produção verifica chain ID, bytecode e seis decimais do token fixado **antes** de oferecer assinatura. Só uma verificação realmente executada grava a proveniência privada `tokenValidated`; status, ACK e registros históricos não a inferem. No preflight AA, proveniência durável dispensa nova leitura primária do token; sem ela, valida o token fixado e persiste o resultado junto ao claim, antes do envio. A política da tesouraria é separada.
 - `observe` em `wallet_to_mb`:
   1. tenta o candidato atual e todo o histórico privado de candidatos inconclusivos persistidos, mesmo sem histórico ou com erro do bundler; o bundler pode indicar um novo candidato, nunca uma conclusão;
+     Uma nova dica sintaticamente válida é persistida sincronamente pelo callback do ledger antes de aguardar verificação nos leitores, inclusive durante indisponibilidade destes. Falha de persistência impede continuar como se a captura fosse durável. A garantia começa na persistência: queda antes da descoberta/captura ou desaparecimento prévio do histórico do bundler ainda pode exigir conciliação manual.
   2. consulta os dois leitores e exige a concordância e o checkpoint comum `safe` descritos acima, calldata canônico completo de `handleOps` no EntryPoint v0.6, operação de hash/sender esperados e eventos canônicos ordenados correspondentes a todas as operações;
   3. aceita o `Transfer(smartAccount → tesouraria, units)` apenas no segmento exato da operação alvo;
   4. substitui o candidato atual sem perder localizadores anteriores ainda inconclusivos; atual e histórico são privados, sobrevivem a reinício e migrações e não integram API/UI. Só promove `tx_hash` público com confirmação ou falha terminal atribuída. `handleAggregatedOps` permanece indeterminado.
@@ -157,6 +158,10 @@ O componente cliente fica em `src/components/privy/`. Antes de assinar, o browse
 | Hash único | `user_op_hash`, quando existente, é único (índice parcial). `tx_hash` é único para envios diretos da tesouraria; em `wallet_to_mb` ele pode se repetir, pois um bundle pode conter várias UserOperations legítimas — a unicidade da devolução é garantida pelo `user_op_hash`. |
 
 O token é persistido em `token_address` junto da reserva e usado na assinatura, preparação da tesouraria, envio, observação e vínculo da captura autenticada. Trocar `MOCK_USDC_ADDRESS` não altera operações históricas. Ausência temporária da chave original do emissor bloqueia recuperação autenticada; ao restaurá-la com o binding, retoma a fase elegível de assinatura, pré-envio ou observação, sem reiniciar relógios/orçamento e sem reviver envio legado. Token irrecuperável permanece manual: não liquida, estorna nem transmite automaticamente. Payload de tesouraria retido deve retomar seu tratamento elegível, não bloquear indefinidamente trabalho posterior.
+
+Um histórico que já contém apenas o marcador de bloqueio, inclusive salvo por uma migração intermediária, não ganha uma fase de assinatura presumida. Com token autenticado e localizador válido, retoma a observação atribuível; payload já vinculado só usa orçamento conhecido remanescente. Sem vínculo suficiente, continua manual.
+
+O boot Next inicia o reconciliador sem aguardar saúde dos RPCs. Isso permite persistir pistas e recuperar trabalho já autorizado durante indisponibilidade; não significa prontidão para novas operações ou liquidação. A preparação de novas AA valida rede e contrato antes de oferecer assinatura. Crédito e estorno continuam exigindo os dois leitores e o checkpoint `safe`.
 
 Em micros, a reconciliação é:
 

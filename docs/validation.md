@@ -14,10 +14,13 @@ Este documento separa procedimentos reproduzíveis de evidência histórica. Res
 | `npm run zk:test` e `npm run zk:reservation:test` | Provas reais dos dois circuitos, vínculos esperados e rejeição de adulterações. |
 | `npm audit --omit=dev --audit-level=high` | Advisories de produção na data da execução; não equivale a auditoria formal. |
 | `npx vitest run tests/poc/readiness.test.ts` | Readiness com ambiente e leitores sintéticos: segundo RPC ausente/duplicado/alias/não-HTTPS, chain incorreta, `safe` ausente/não suportado, fonte indisponível e checkpoint divergente. Sem carregar `.env` ou contatar serviços. |
+| `npx vitest run tests/poc/script-env.test.ts` | Loader oficial Next em cwd temporário sintético: precedência por modo, shell, expansão, troca de cache sob `NODE_ENV=test`, CLI com configuração inválida e erro sanitizado. Sem serviços. |
 
 No Windows nativo, use PowerShell e `npm.cmd`, dependências instaladas no próprio Windows e diretório pessoal para arquivos privados. Compatibilidade documentada, workflow configurado ou sucesso no Linux não são evidência de execução Windows: registre os resultados efetivos e a revisão testada separadamente.
 
 O aceite exige dois RPCs com evidência semanticamente equivalente/divergente, cabeças `safe` desiguais e checkpoint mínimo canônico corroborado; token fixado e recuperação de fase após restaurar chaves originais; histórico privado de candidatos preservado em substituições/reinícios/migrações; preflight somente leitura antes do claim e três tentativas AA vitalícias sem reset por ACK/restart; concorrência e orçamento legado desconhecido. Deve distinguir preparação durável interrompida pelo prazo de observação, assinatura não recebida pré-envio, fila assinada, claim, ACK-only, falha atribuída finalizada, observação vencida com reserva retida, backoff pós-limite e `timeout` exclusivamente simulado.
+
+Inclua descoberta persistida antes de leitores indisponíveis e perda posterior do histórico do bundler; isso não garante recuperar localizadores nunca capturados. Valide proveniência privada do token antes da assinatura, reaproveitamento AA sem leitura primária redundante e validação pré-claim para legado sem prova. Recuperação deve cobrir fases bloqueadas do predecessor e novas. Na janela externa curta, ACK/receipt abaixo do checkpoint comum `safe` pode deixar `submitted`; após prazo, `unknown`. Ambos exigem ledger intacto/reserva/sem `settledAt`, não saldos externos inalterados.
 
 ## Verificações com a Sepolia
 

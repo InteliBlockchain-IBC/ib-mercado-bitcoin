@@ -4,6 +4,12 @@ import {
   createPublicClient,
   createWalletClient,
   encodeFunctionData,
+  defineTransaction,
+  defineTransactionReceipt,
+  transactionType,
+  type RpcTransaction,
+  type RpcTransactionReceipt,
+  type Transport,
   http,
   isAddress,
   isAddressEqual,
@@ -19,7 +25,7 @@ import { createUserOperationReader, ENTRY_POINT_V06, type UserOperationReader } 
 import { createTreasurySender, type TreasurySender } from "./treasury-sender.ts";
 import { mockUsdcAbi, MOCK_USDC_DECIMALS } from "./mock-usdc.ts";
 import { BridgeError } from "../domain/money.ts";
-import type { PersistedOperation } from "../wallet/wallet-provider.ts";
+import type { BroadcastPreflightResult, PersistedOperation } from "../wallet/wallet-provider.ts";
 
 export interface SepoliaConfig {
   rpcUrl: string;
@@ -82,24 +88,71 @@ function rpcOrigin(value: string): string {
   return `${url.hostname.toLowerCase().replace(/\.+$/, "")}:${url.port || "443"}`;
 }
 
-/**
- * Lê e valida a configuração Sepolia. As mensagens de erro citam apenas o nome
- * das variáveis, nunca seus valores.
- */
-export function readSepoliaConfig(env: Readonly<Record<string, string | undefined>> = process.env): SepoliaConfig {
+export function readConfirmationRpcConfig(env: Readonly<Record<string, string | undefined>> = process.env): {
+  rpcUrl: string; confirmationRpcUrl: string;
+} {
   const rpcUrl = env.ALCHEMY_RPC_URL?.trim();
   const confirmationRpcUrl = env.CONFIRMATION_RPC_URL?.trim();
-  const token = env.MOCK_USDC_ADDRESS?.trim();
-  const treasuryAddress = env.TREASURY_ADDRESS?.trim();
-  const treasuryPrivateKey = env.TREASURY_PRIVATE_KEY?.trim();
-  const pimlicoApiKey = env.PIMLICO_API_KEY?.trim();
-
   const errors: string[] = [];
   if (!validHttpsUrl(rpcUrl)) errors.push("ALCHEMY_RPC_URL deve ser uma URL HTTPS válida.");
   if (!validHttpsUrl(confirmationRpcUrl)) errors.push("CONFIRMATION_RPC_URL deve ser uma URL HTTPS válida.");
   if (validHttpsUrl(rpcUrl) && validHttpsUrl(confirmationRpcUrl) && rpcOrigin(rpcUrl) === rpcOrigin(confirmationRpcUrl)) {
     errors.push("CONFIRMATION_RPC_URL deve ter origem distinta de ALCHEMY_RPC_URL.");
   }
+  if (errors.length || !rpcUrl || !confirmationRpcUrl) throw new Error(`Configuração Sepolia inválida: ${errors.join(" ")}`);
+  return { rpcUrl, confirmationRpcUrl };
+}
+
+function optionalRpcQuantity(value: unknown): bigint | null | undefined {
+  return value == null ? value : BigInt(value as string);
+}
+
+/** Preserve wire absence before viem's null defaults erase it. All other
+ * required quantities remain validated by the evidence verifier, not inferred. */
+export function createConfirmationClient(rpcUrl: string, transport: Transport = http(rpcUrl, { retryCount: 0 })): ReceiptReader & PublicClient {
+  return createPublicClient({
+    chain: {
+      ...sepolia,
+      formatters: {
+        transaction: defineTransaction({
+          format: (raw: Omit<RpcTransaction, "yParity"> & { yParity?: unknown }) => ({
+            to: raw.to,
+            // viem omits inapplicable fee fields. Keep supplied contradictions
+            // visible to the verifier instead of silently dropping evidence.
+            gasPrice: optionalRpcQuantity(raw.gasPrice),
+            maxFeePerGas: optionalRpcQuantity(raw.maxFeePerGas),
+            maxPriorityFeePerGas: optionalRpcQuantity(raw.maxPriorityFeePerGas),
+            maxFeePerBlobGas: optionalRpcQuantity(raw.maxFeePerBlobGas),
+            accessList: raw.accessList,
+            ...(raw.type === "0x0" && raw.yParity !== undefined
+              ? { yParity: raw.yParity === null ? null : Number(raw.yParity) } : {}),
+          }),
+        }),
+        transactionReceipt: defineTransactionReceipt({
+          format: (raw: Omit<RpcTransactionReceipt, "type"> & { type?: string | null }) => ({
+            to: raw.to,
+            type: raw.type == null ? raw.type : Object.hasOwn(transactionType, raw.type)
+              ? transactionType[raw.type as keyof typeof transactionType] : raw.type,
+          }),
+        }),
+      },
+    },
+    transport,
+  }) as unknown as ReceiptReader & PublicClient;
+}
+
+/**
+ * Lê e valida a configuração Sepolia. As mensagens de erro citam apenas o nome
+ * das variáveis, nunca seus valores.
+ */
+export function readSepoliaConfig(env: Readonly<Record<string, string | undefined>> = process.env): SepoliaConfig {
+  const { rpcUrl, confirmationRpcUrl } = readConfirmationRpcConfig(env);
+  const token = env.MOCK_USDC_ADDRESS?.trim();
+  const treasuryAddress = env.TREASURY_ADDRESS?.trim();
+  const treasuryPrivateKey = env.TREASURY_PRIVATE_KEY?.trim();
+  const pimlicoApiKey = env.PIMLICO_API_KEY?.trim();
+
+  const errors: string[] = [];
   if (!pimlicoApiKey || !PIMLICO_KEY.test(pimlicoApiKey)) {
     errors.push("PIMLICO_API_KEY deve estar configurada (8 a 256 caracteres [A-Za-z0-9_-]).");
   }
@@ -141,14 +194,13 @@ export function createSepoliaClients(cfg: SepoliaConfig): {
   treasury: TreasurySender;
   userOperations: UserOperationReader;
   initialize(): Promise<void>;
-  preflightBroadcast(operation: PersistedOperation, signedPayload: string): Promise<void>;
+  validateTokenContract(token: Hex): Promise<void>;
+  preflightBroadcast(operation: PersistedOperation, signedPayload: string): Promise<BroadcastPreflightResult>;
   broadcast(operation: PersistedOperation, signedPayload: string): Promise<void>;
 } {
   const transport = http(cfg.rpcUrl, { retryCount: 0 });
-  const publicClient = createPublicClient({ chain: sepolia, transport });
-  const confirmationClient = createPublicClient({
-    chain: sepolia, transport: http(cfg.confirmationRpcUrl, { retryCount: 0 }),
-  });
+  const publicClient = createConfirmationClient(cfg.rpcUrl, transport);
+  const confirmationClient = createConfirmationClient(cfg.confirmationRpcUrl);
   const account = privateKeyToAccount(cfg.treasuryPrivateKey);
   const walletClient = createWalletClient({ account, chain: sepolia, transport });
 
@@ -206,6 +258,7 @@ export function createSepoliaClients(cfg: SepoliaConfig): {
     treasury,
     userOperations,
     initialize,
+    validateTokenContract: (token) => validateSepolia(publicClient, token),
     async preflightBroadcast(operation, signedPayload) {
       if (!validAddress(operation.token ?? undefined)) {
         throw new BridgeError("INDETERMINATE_TOKEN", "Token da operação indeterminado; requer reconciliação manual.", 409);
@@ -216,6 +269,10 @@ export function createSepoliaClients(cfg: SepoliaConfig): {
         // Admission already authenticated the reserved asset and network. AA
         // dispatch must not consume attempts on redundant primary-RPC reads.
         JSON.parse(signedPayload);
+        if (operation.tokenValidated !== true) {
+          await validateSepolia(publicClient, operation.token as Hex);
+          return { tokenValidated: true };
+        }
       }
     },
     async broadcast(operation, signedPayload) {

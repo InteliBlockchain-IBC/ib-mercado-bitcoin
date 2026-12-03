@@ -7,9 +7,11 @@ import { DatabaseSync } from "node:sqlite";
 import { encodeFunctionData, parseAbi } from "viem";
 import { encodeTransferCall, parseSignedUserOperation } from "../../src/lib/chain/index.ts";
 import type { ExpectedTransfer, ReceiptReader, UserOperationReceiptLike, VerificationResult } from "../../src/lib/chain/index.ts";
-import { Ledger } from "../../src/lib/domain/ledger.ts";
-import { PrivyWalletProvider } from "../../src/lib/wallet/privy-wallet-provider.ts";
-import type { PersistedOperation } from "../../src/lib/wallet/wallet-provider.ts";
+import { Ledger, getLedger } from "../../src/lib/domain/ledger.ts";
+import { PrivyWalletProvider, createPrivyWalletProvider } from "../../src/lib/wallet/privy-wallet-provider.ts";
+import { registerPrivyFactory, type PersistedOperation } from "../../src/lib/wallet/wallet-provider.ts";
+import * as reservationKeyModule from "../../src/lib/server/reservation-key.ts";
+import { register } from "../../src/instrumentation.ts";
 import { POST } from "../../src/app/api/[...path]/route.ts";
 import { syntheticLedger, syntheticReservationKeys } from "../helpers/synthetic-ledger.ts";
 
@@ -56,7 +58,8 @@ function fixture() {
   const broadcast = vi.fn(async (_operation: PersistedOperation, _payload: string) => {});
   const preflightBroadcast = vi.fn(async (_operation: PersistedOperation, _payload: string) => {});
   const prepareTransfer = vi.fn(async (_to: Hex, _units: bigint, _token?: Hex): Promise<{ txHash: Hex; signedPayload?: Hex }> => ({ txHash: TX }));
-  const provider = (token: Hex = TOKEN) => new PrivyWalletProvider({ token, treasury: { address: TREASURY, prepareTransfer }, publicClient, confirmationClient, userOperations: { getUserOperationReceipt: getReceipt }, preflightBroadcast, broadcast, verify });
+  const initialize = vi.fn(async () => {});
+  const provider = (token: Hex = TOKEN) => new PrivyWalletProvider({ token, treasury: { address: TREASURY, prepareTransfer }, publicClient, confirmationClient, userOperations: { getUserOperationReceipt: getReceipt }, initialize, preflightBroadcast, broadcast, verify });
   let ledger = syntheticLedger(path, provider());
   const opened = [ledger];
   onTestFinished(() => { for (const item of opened) { try { item.close(); } catch { /* closed by restart */ } } rmSync(dir, { recursive: true, force: true }); });
@@ -81,7 +84,7 @@ function fixture() {
     ledger.submitUserOperation(id, tx.id, signed.hash, NOW + 400, signed.payload);
     return { tx, signed };
   };
-  return { get ledger() { return ledger; }, id, session: login.token, provider, publicClient, confirmationClient, verify, getReceipt, preflightBroadcast, broadcast, prepareTransfer, reopen, awaiting, queued, path, opened };
+  return { get ledger() { return ledger; }, id, session: login.token, provider, publicClient, confirmationClient, initialize, verify, getReceipt, preflightBroadcast, broadcast, prepareTransfer, reopen, awaiting, queued, path, opened };
 }
 
 test.each([false, true])("wrong-provider open rolls back simulated pending state and migration DDL (legacy schema=%s)", async legacySchema => {
@@ -467,4 +470,152 @@ test("lazy Privy dependency failure occurs before claim and recovers without con
   await f.ledger.advance(f.id, NOW + 4_500);
   assert.equal(f.broadcast.mock.calls.length, 1);
   assert.equal(Number(f.ledger.db.prepare("SELECT broadcast_attempts FROM transfers WHERE id=?").get(tx.id)!.broadcast_attempts), 1);
+});
+
+test.each(["primary", "secondary"] as const)("discovery survives %s outage after restart and lost bundler history", async reader => {
+  const f = fixture(); const { tx } = await f.queued();
+  f.reopen();
+  f.initialize.mockRejectedValue(new Error(`${reader} unavailable`));
+  f.verify.mockRejectedValue(new Error(`${reader} unavailable`));
+  f.getReceipt.mockResolvedValue(receipt(CANDIDATE));
+  await f.ledger.advance(f.id, NOW + 500);
+  assert.equal(f.ledger.db.prepare("SELECT candidate_tx_hash FROM transfers WHERE id=?").get(tx.id)!.candidate_tx_hash, CANDIDATE);
+  assert.ok(!JSON.stringify(f.ledger.state(f.id)).includes(CANDIDATE));
+  assert.equal(f.ledger.state(f.id).balances.walletReserved, "1.00");
+  assert.equal(f.broadcast.mock.calls.length, 1, "an eligible send is independent of reader availability");
+  f.reopen();
+  f.getReceipt.mockRejectedValue(new Error("bundler history lost"));
+  f.verify.mockResolvedValue({ status: "confirmed", blockNumber: 1n });
+  const state = await f.ledger.advance(f.id, NOW + 4_500);
+  assert.equal(state.transactions.find(t => t.id === tx.id)!.txHash, CANDIDATE);
+  assert.equal(state.balances.walletReserved, "0.00");
+});
+
+test("restart during verification retains newly discovered and replaced locators before any await", async () => {
+  const f = fixture(); const { tx } = await f.queued();
+  f.ledger.db.prepare("UPDATE transfers SET candidate_tx_hash=? WHERE id=?").run(FALSE, tx.id);
+  f.getReceipt.mockResolvedValue(receipt(CANDIDATE));
+  const entered = Promise.withResolvers<void>(), verification = Promise.withResolvers<VerificationResult>();
+  f.verify.mockImplementationOnce(() => { entered.resolve(); return verification.promise; });
+  const advancing = f.ledger.reconcileAll(NOW + 500);
+  await entered.promise;
+  const persisted = f.ledger.db.prepare("SELECT candidate_tx_hash FROM transfers WHERE id=?").get(tx.id)!;
+  const history = f.ledger.db.prepare("SELECT tx_hash FROM transfer_candidates WHERE transfer_id=?").all(tx.id).map(row => row.tx_hash);
+  f.reopen();
+  f.getReceipt.mockRejectedValue(new Error("bundler history lost"));
+  f.verify.mockImplementation(async (_readers, expected) => expected.txHash === CANDIDATE
+    ? { status: "confirmed", blockNumber: 1n } : { status: "pending" });
+  verification.resolve({ status: "pending" });
+  await advancing;
+  assert.equal(persisted.candidate_tx_hash, CANDIDATE, "capture must precede verification, not its eventual return");
+  assert.deepEqual(history, [FALSE]);
+  const state = await f.ledger.advance(f.id, NOW + 500);
+  assert.equal(state.transactions.find(t => t.id === tx.id)!.txHash, CANDIDATE);
+  assert.equal(state.balances.walletReserved, "0.00");
+});
+
+const predecessorPhases = ["queued", "hash-only", "treasury", "unsigned", "processing"] as const;
+test.each(predecessorPhases.flatMap(phase => [false, true].map(sentinelBackup => ({ phase, sentinelBackup }))))(
+  "predecessor blocked $phase recovers only attributable work (sentinel backup=$sentinelBackup)", async ({ phase, sentinelBackup }) => {
+  const f = fixture();
+  const tx = phase === "treasury"
+    ? (await f.ledger.transfer(f.id, { direction: "mb_to_wallet", amount: "10" }, "predecessor-treasury", NOW + 100)).transactions[0]
+    : phase === "queued" || phase === "hash-only" ? (await f.queued()).tx : await f.awaiting();
+  if (phase === "queued") await f.ledger.advance(f.id, NOW + 500);
+  if (phase === "hash-only") f.ledger.db.prepare("UPDATE transfers SET simulation_id='legacy-hash',signed_payload=NULL,broadcast_budget_known=0 WHERE id=?").run(tx.id);
+  if (phase === "processing") f.ledger.db.prepare("UPDATE transfers SET status='processing' WHERE id=?").run(tx.id);
+  const before = f.ledger.db.prepare("SELECT created_at,submitted_at,broadcast_attempts,broadcast_budget_known FROM transfers WHERE id=?").get(tx.id)!;
+  f.ledger.db.prepare("UPDATE transfers SET token_address=NULL,status='unknown',settles_at=8640000000000000,failure_reason='Contrato histórico indeterminado. A reserva exige conciliação manual.' WHERE id=?").run(tx.id);
+  f.ledger.db.prepare("DELETE FROM transfer_token_recovery WHERE transfer_id=?").run(tx.id);
+  if (sentinelBackup) {
+    f.ledger.db.prepare("INSERT INTO transfer_token_recovery(transfer_id,status,settles_at,failure_reason) VALUES(?,?,?,?)")
+      .run(tx.id, "unknown", 8640000000000000, "Contrato histórico indeterminado. A reserva exige conciliação manual.");
+  }
+  f.reopen(OTHER, true);
+  assert.deepEqual(f.ledger.db.prepare("SELECT created_at,submitted_at,broadcast_attempts,broadcast_budget_known FROM transfers WHERE id=?").get(tx.id), before);
+  assert.equal(f.ledger.db.prepare("SELECT token_address FROM transfers WHERE id=?").get(tx.id)!.token_address, TOKEN);
+  f.getReceipt.mockResolvedValue(receipt(CANDIDATE));
+  f.verify.mockResolvedValue({ status: "confirmed", blockNumber: 1n });
+  const sends = f.broadcast.mock.calls.length;
+  const state = await f.ledger.advance(f.id, NOW + 4_500);
+  const current = state.transactions.find(t => t.id === tx.id)!;
+  const attributable = phase === "queued" || phase === "hash-only" || phase === "treasury";
+  assert.equal(current.status, attributable ? "confirmed" : "unknown");
+  assert.equal(current.settledAt !== null, attributable);
+  assert.equal(current.signatureRequest, null);
+  assert.equal(f.broadcast.mock.calls.length, sends);
+  assert.equal(state.balances.walletReserved, attributable ? "0.00" : "1.00");
+  assert.equal(state.balances.custodialReserved, "0.00");
+  assert.equal(state.reconciliation.balanced, true);
+});
+
+test("predecessor phase stays recoverable through an intermediate restart without its verification key", async () => {
+  const f = fixture(); const { tx } = await f.queued();
+  f.ledger.db.prepare("UPDATE transfers SET token_address=NULL,status='unknown',settles_at=8640000000000000 WHERE id=?").run(tx.id);
+  f.ledger.db.prepare("DELETE FROM transfer_token_recovery WHERE transfer_id=?").run(tx.id);
+  f.reopen(OTHER, false, true);
+  f.reopen(OTHER, true);
+  f.getReceipt.mockResolvedValue(receipt(CANDIDATE));
+  f.verify.mockResolvedValue({ status: "confirmed", blockNumber: 1n });
+  const state = await f.ledger.advance(f.id, NOW + 500);
+  assert.equal(state.transactions.find(t => t.id === tx.id)!.status, "confirmed");
+  assert.equal(state.balances.walletReserved, "0.00");
+  assert.equal(state.reconciliation.balanced, true);
+});
+
+test.each(["primary", "secondary"])("actual Next startup preserves discovery during %s health outage", async reader => {
+  const f = fixture(); const { tx } = await f.queued();
+  const globals = globalThis as typeof globalThis & { mbBridgeLedger?: Ledger };
+  const previous = globals.mbBridgeLedger;
+  const hint = Promise.withResolvers<UserOperationReceiptLike | null>();
+  onTestFinished(() => {
+    hint.resolve(null);
+    globals.mbBridgeLedger = previous;
+    registerPrivyFactory(() => createPrivyWalletProvider());
+    vi.restoreAllMocks();
+    vi.unstubAllEnvs();
+  });
+  f.ledger.close();
+  delete globals.mbBridgeLedger;
+  registerPrivyFactory(() => f.provider());
+  vi.spyOn(reservationKeyModule, "loadReservationKeys").mockReturnValue(syntheticReservationKeys);
+  vi.spyOn(Date, "now").mockReturnValue(NOW + 500);
+  vi.stubEnv("NEXT_RUNTIME", "nodejs");
+  vi.stubEnv("WALLET_PROVIDER", "privy");
+  vi.stubEnv("MB_DATABASE_PATH", f.path);
+  vi.stubEnv("POC_RECONCILE_INTERVAL_MS", "60000");
+  f.initialize.mockClear().mockRejectedValue(new Error(`${reader} health unavailable`));
+  f.verify.mockRejectedValue(new Error(`${reader} evidence unavailable`));
+  f.preflightBroadcast.mockRejectedValue(new Error("unvalidated contract read unavailable"));
+  f.getReceipt.mockReturnValueOnce(hint.promise);
+
+  try { await register(); }
+  finally { if (globals.mbBridgeLedger && globals.mbBridgeLedger !== previous) f.opened.push(globals.mbBridgeLedger); }
+  const booted = getLedger();
+  await vi.waitFor(() => assert.equal(f.getReceipt.mock.calls.length, 1));
+  hint.resolve(receipt(TX));
+  await vi.waitFor(() => assert.equal(
+    booted.db.prepare("SELECT candidate_tx_hash FROM transfers WHERE id=?").get(tx.id)!.candidate_tx_hash, TX,
+  ));
+  const held = booted.state(f.id);
+  assert.equal(held.transactions.find(item => item.id === tx.id)!.txHash, null);
+  assert.equal(held.balances.walletReserved, "1.00");
+  assert.equal(f.broadcast.mock.calls.length, 0);
+  assert.equal(f.initialize.mock.calls.length, 0, "startup must not await admission health");
+
+  booted.close(); delete globals.mbBridgeLedger;
+  vi.mocked(Date.now).mockReturnValue(NOW + 1_000_000);
+  f.getReceipt.mockRejectedValue(new Error("bundler history lost"));
+  f.verify.mockResolvedValue({ status: "confirmed", blockNumber: 1n });
+  try { await register(); }
+  finally { if (globals.mbBridgeLedger && globals.mbBridgeLedger !== previous) f.opened.push(globals.mbBridgeLedger); }
+  const resumed = getLedger();
+  await vi.waitFor(() => assert.equal(resumed.state(f.id).transactions.find(item => item.id === tx.id)!.status, "confirmed"));
+  const settled = resumed.state(f.id);
+  assert.equal(settled.transactions.find(item => item.id === tx.id)!.txHash, TX);
+  assert.equal(settled.balances.walletReserved, "0.00");
+  assert.equal(settled.balances.walletAvailable, "9.00");
+  assert.equal(settled.balances.custodialAvailable, "9991.00");
+  assert.equal(settled.reconciliation.balanced, true);
+  assert.equal(f.initialize.mock.calls.length, 0);
 });

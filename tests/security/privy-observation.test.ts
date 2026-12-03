@@ -1,5 +1,5 @@
 import { syntheticLedger } from "../helpers/synthetic-ledger.ts";
-import { test, onTestFinished, vi } from "vitest";
+import { test, onTestFinished, vi, afterEach } from "vitest";
 import assert from "node:assert/strict";
 import { encodeAbiParameters, encodeEventTopics, encodeFunctionData, getAddress, keccak256, parseAbi, toHex } from "viem";
 import { entryPoint06Abi, getUserOperationHash } from "viem/account-abstraction";
@@ -50,6 +50,8 @@ const USER_OP = getUserOperationHash({
 const BLOCK_HASH = `0x${"aa".repeat(32)}` as Hex;
 const BUNDLE_TX = `0x${"bb".repeat(32)}` as Hex;
 const NOW = 1_700_000_000_000;
+const discoveredCandidates: string[] = [];
+afterEach(() => { discoveredCandidates.length = 0; });
 
 function transferLog(
   value: bigint,
@@ -238,7 +240,7 @@ async function observeWithoutThrowing(
   operation: PersistedOperation = aaOperation(),
 ) {
   try {
-    return await provider.observe(operation);
+    return await provider.observe(operation, NOW, hash => discoveredCandidates.push(hash));
   } catch {
     return null;
   }
@@ -254,9 +256,36 @@ test("bundler apenas descobre o bundle; confirmação positiva vem do receipt RP
   });
   const rpcLogs = [beforeExecutionLog(), transferLog(12_500_000n), userOperationEventLog(USER_OP)];
   assert.deepEqual(
-    await makeDefaultProvider(inconsistentBundler, rpcLogs).observe(aaOperation()),
+    await makeDefaultProvider(inconsistentBundler, rpcLogs).observe(aaOperation(), NOW, hash => discoveredCandidates.push(hash)),
     { status: "confirmed", txHash: BUNDLE_TX },
   );
+  assert.deepEqual(discoveredCandidates, [BUNDLE_TX]);
+});
+
+test.each(["primary", "secondary"] as const)("real dual verifier retains discovery independently of a %s chain initialization outage", async failedReader => {
+  const logs = [beforeExecutionLog(), transferLog(12_500_000n), userOperationEventLog(USER_OP)];
+  let unavailable = true;
+  const readers = (["primary", "secondary"] as const).map(name => ({
+    ...rpcReceipt(logs),
+    async getChainId() {
+      if (unavailable && name === failedReader) throw new Error("synthetic reader outage");
+      return 11155111;
+    },
+  }));
+  const lookup = vi.fn(async (): Promise<UserOperationReceiptLike | null> => userOpReceipt({ logs }));
+  const initialize = vi.fn(async () => { await Promise.all(readers.map(reader => reader.getChainId())); });
+  const provider = new PrivyWalletProvider({
+    token: TOKEN, treasury: { address: TREASURY, prepareTransfer: async () => ({ txHash: TX }) },
+    publicClient: readers[0]!, confirmationClient: readers[1]!, userOperations: { getUserOperationReceipt: lookup }, initialize,
+  });
+  let retained: string | null = null;
+  const persist = (hash: string) => { retained = hash; };
+  assert.deepEqual(await provider.observe(aaOperation(), NOW, persist), { status: "pending", candidateTxHash: BUNDLE_TX });
+  assert.equal(retained, BUNDLE_TX);
+  assert.equal(initialize.mock.calls.length, 0, "observation relies on the verifier's chain checks, not an admission gate");
+  unavailable = false;
+  lookup.mockRejectedValue(new Error("bundler history lost"));
+  assert.deepEqual(await provider.observe(aaOperation({ candidateTxHash: retained }), NOW, persist), { status: "confirmed", txHash: BUNDLE_TX });
 });
 
 test("AUD-001: evento ausente/ambíguo, fora do segmento ou revertido não confirma", async () => {
@@ -291,7 +320,7 @@ test("AUD-001: evento ausente/ambíguo, fora do segmento ou revertido não confi
     userOpReceipt({
       logs: [beforeExecutionLog(), userOperationEventLog(USER_OP, USER, false)],
     }),
-  ).observe(aaOperation());
+  ).observe(aaOperation(), NOW, hash => discoveredCandidates.push(hash));
   const duplicateEvent = await observeWithoutThrowing(makeDefaultProvider(
     userOpReceipt({
       logs: [
@@ -326,7 +355,7 @@ test("AUD-001: evento ausente/ambíguo, fora do segmento ou revertido não confi
 
 test("contradictory no-paymaster failure with retained Transfer is unsupported, not a refund", async () => {
   const logs = [beforeExecutionLog(), transferLog(12_500_000n), userOperationEventLog(USER_OP, USER, false)];
-  const result = await makeDefaultProvider(userOpReceipt({ logs })).observe(aaOperation());
+  const result = await makeDefaultProvider(userOpReceipt({ logs })).observe(aaOperation(), NOW, hash => discoveredCandidates.push(hash));
   assert.equal(result.status, "pending");
 });
 
@@ -362,12 +391,12 @@ test("transação revertida de terceiro informada pelo bundler não vira falha t
     reason: "Transação revertida na rede.",
     failureEvidence: "transaction",
   }, userOpReceipt());
-  assert.deepEqual(await falseAssociation.provider.observe(aaOperation()), { status: "pending", candidateTxHash: BUNDLE_TX });
+  assert.deepEqual(await falseAssociation.provider.observe(aaOperation(), NOW, hash => discoveredCandidates.push(hash)), { status: "pending", candidateTxHash: BUNDLE_TX });
 });
 
 test("UserOperation válida continua confirmada", async () => {
   const { provider } = makeProvider({ status: "confirmed", blockNumber: 5n }, userOpReceipt());
-  assert.deepEqual(await provider.observe(aaOperation()), { status: "confirmed", txHash: BUNDLE_TX });
+  assert.deepEqual(await provider.observe(aaOperation(), NOW, hash => discoveredCandidates.push(hash)), { status: "confirmed", txHash: BUNDLE_TX });
 });
 
 test("old-token direct receipt is observable after config changes; new-token receipt cannot settle it", async () => {
@@ -384,9 +413,9 @@ test("old-token direct receipt is observable after config changes; new-token rec
     publicClient: reader(), confirmationClient: reader(), userOperations: { getUserOperationReceipt: async () => null },
   });
   const operation = aaOperation({ direction: "mb_to_wallet", txHash: TX, userOpHash: null, fromAddress: TREASURY, toAddress: USER });
-  assert.equal((await provider.observe(operation)).status, "pending");
+  assert.equal((await provider.observe(operation, NOW, hash => discoveredCandidates.push(hash))).status, "pending");
   logs = [transferLog(12_500_000n, TREASURY, USER)];
-  assert.equal((await provider.observe(operation)).status, "confirmed");
+  assert.equal((await provider.observe(operation, NOW, hash => discoveredCandidates.push(hash))).status, "confirmed");
 });
 
 test.each([

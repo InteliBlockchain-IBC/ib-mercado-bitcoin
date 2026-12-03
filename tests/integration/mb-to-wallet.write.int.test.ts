@@ -28,8 +28,8 @@ import type { BridgeState } from "../../src/lib/domain/contracts.ts";
 type Hex = `0x${string}`;
 const enabled = process.env.POC_INTEGRATION_WRITE === "1";
 const missing = missingEnv(WRITE_ENV);
-const skip = !enabled || missing.length > 0;
-if (enabled && missing.length > 0) console.warn(`[integração] teste de escrita pulado; ausentes: ${missing.join(", ")}`);
+const skip = !enabled;
+if (enabled && missing.length > 0) throw new Error(`Configuração de integração de escrita ausente: ${missing.join(", ")}`);
 
 const AMOUNT = "0.01";
 const AMOUNT_UNITS = 10_000n; // 0,01 * 10^6
@@ -45,10 +45,15 @@ describe.skipIf(skip)("Sepolia MB → wallet ponta a ponta (gasta gas da tesoura
   let smartAccount: Hex;
   let before: bigint;
   let observation: LedgerObservation | undefined;
+  let operationId: string;
 
   const balanceOf = () => client.readContract({ address: token, abi: erc20Abi, functionName: "balanceOf", args: [smartAccount] });
   const assertHold = (state: BridgeState) => {
-    expect(state.transactions[0].status).toBe("unknown");
+    expect(state.transactions[0].id).toBe(operationId);
+    expect(state.transactions[0].direction).toBe("mb_to_wallet");
+    expect(state.transactions[0].amount).toBe(AMOUNT);
+    expect(state.transactions[0].txHash).toMatch(/^0x[0-9a-fA-F]{64}$/);
+    expect(["submitted", "unknown"]).toContain(state.transactions[0].status);
     expect(state.transactions[0].settledAt).toBeNull();
     expect(state.balances.custodialAvailable).toBe("9999.99");
     expect(state.balances.custodialReserved).toBe("0.01");
@@ -87,10 +92,8 @@ describe.skipIf(skip)("Sepolia MB → wallet ponta a ponta (gasta gas da tesoura
 
     const state = await ledger.transfer(accountId!, { direction: "mb_to_wallet", amount: AMOUNT }, `int-${randomUUID()}`);
     expect(state.transactions).toHaveLength(1);
-    expect(state.transactions[0].status, state.transactions[0].failureReason ?? "").toBe("unknown");
-    expect(state.transactions[0].txHash).toMatch(/^0x[0-9a-f]{64}$/);
-    expect(state.balances.custodialAvailable).toBe("9999.99");
-    expect(state.balances.custodialReserved).toBe("0.01");
+    operationId = state.transactions[0].id;
+    assertHold(state);
 
     observation = await observeLedgerTransfer({
       initialState: state,
@@ -106,6 +109,7 @@ describe.skipIf(skip)("Sepolia MB → wallet ponta a ponta (gasta gas da tesoura
     expect(observation, "a observação limitada deve terminar antes da verificação terminal").toBeDefined();
     if (!observation) throw new Error("Observação limitada não concluída.");
     if (observation.kind === "inconclusive") {
+      expect(observation.reason).toBe("external_finality_observation_window_elapsed");
       assertHold(observation.state);
       const reason = "INCONCLUSIVO: janela externa de observação safe terminou com reserva mantida; liquidação terminal NÃO exercitada, sem falha ou estorno por timeout.";
       console.warn(`[integração] ${reason}`);
@@ -113,6 +117,7 @@ describe.skipIf(skip)("Sepolia MB → wallet ponta a ponta (gasta gas da tesoura
     }
     const state = observation.state;
     const tx = state.transactions[0];
+    expect(tx.id).toBe(operationId);
     expect(observation.status, tx.failureReason ?? "").toBe("confirmed");
     expect(tx.status, tx.failureReason ?? "").toBe("confirmed");
     expect(tx.settledAt).not.toBeNull();

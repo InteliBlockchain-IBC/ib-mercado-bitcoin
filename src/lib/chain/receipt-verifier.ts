@@ -102,10 +102,10 @@ export interface TransferReceipt {
   blockHash: Hex;
   blockNumber: bigint;
   from: Hex;
-  to: Hex | null;
+  to?: Hex | null;
   contractAddress: Hex | null | undefined;
   transactionIndex: number;
-  type: ReceiptTransaction["type"];
+  type?: ReceiptTransaction["type"] | null;
   gasUsed: bigint;
   cumulativeGasUsed: bigint;
   effectiveGasPrice: bigint;
@@ -295,10 +295,9 @@ function coherentEvidence(receipt: TransferReceipt, transaction: ReceiptTransact
   if (transaction.type !== "eip7702" && transaction.authorizationList?.length) return false;
   if (typeof receipt.from !== "string" || !isAddress(receipt.from, { strict: false })
     || !sameRpcValue(receipt.from, transaction.from)
-    || (receipt.to !== null && (typeof receipt.to !== "string" || !isAddress(receipt.to, { strict: false })))
-    || !sameRpcValue(receipt.to, transaction.to)
+    || (receipt.to !== undefined && !sameRpcValue(receipt.to, transaction.to))
     || receipt.transactionIndex !== transaction.transactionIndex
-    || receipt.type !== transaction.type
+    || (receipt.type !== undefined && receipt.type !== transaction.type)
     || !isMinedBlock(receipt.gasUsed) || receipt.gasUsed === 0n || receipt.gasUsed > transaction.gas
     || !isMinedBlock(receipt.cumulativeGasUsed) || receipt.cumulativeGasUsed < receipt.gasUsed
     || (receipt.transactionIndex === 0 && receipt.cumulativeGasUsed !== receipt.gasUsed)
@@ -309,7 +308,7 @@ function coherentEvidence(receipt: TransferReceipt, transaction: ReceiptTransact
     || typeof receipt.logsBloom !== "string" || !/^0x[0-9a-f]{512}$/i.test(receipt.logsBloom)) return false;
   if (receipt.contractAddress != null && (typeof receipt.contractAddress !== "string"
     || !isAddress(receipt.contractAddress, { strict: false }) || transaction.to !== null || receipt.status === "reverted")) return false;
-  if (receipt.root != null && !isHash(receipt.root)) return false;
+  if (receipt.root != null) return false;
   for (const field of ["blobGasUsed", "blobGasPrice"] as const) {
     if (receipt[field] !== undefined && !isMinedBlock(receipt[field])) return false;
     if (transaction.type !== "eip4844" && (receipt[field] ?? 0n) !== 0n) return false;
@@ -456,6 +455,13 @@ async function readEvidence(client: ReceiptReader, expected: ExpectedTransfer): 
     client.getTransactionReceipt({ hash: expected.txHash }),
     client.getBlock({ blockTag: "safe" }),
   ]);
+  // Only absence may inherit the complete matched transaction. Supplied null
+  // remains evidence and must conflict with a non-null transfer recipient.
+  const completeReceipt = receipt && (receipt.to === undefined || receipt.type === undefined) ? {
+    ...receipt,
+    to: receipt.to === undefined ? transaction?.to : receipt.to,
+    type: receipt.type === undefined ? transaction?.type : receipt.type,
+  } : receipt;
   if (!coherentEvidence(receipt, transaction, expected)
     || !safe || !isMinedBlock(safe.number) || !isHash(safe.hash)
     || receipt.blockNumber > safe.number) return null;
@@ -468,7 +474,7 @@ async function readEvidence(client: ReceiptReader, expected: ExpectedTransfer): 
   timestamp = mergeTimestamp(timestamp, receipt.blockTimestamp);
   for (const log of receipt.logs) timestamp = mergeTimestamp(timestamp, log.blockTimestamp);
   if (timestamp === null || mergeTimestamp(optionalTimestamp(safeCanonical.timestamp), safe.timestamp) === null) return null;
-  return { transaction, receipt, safe, safeCanonical, canonical, timestamp };
+  return { transaction, receipt: completeReceipt, safe, safeCanonical, canonical, timestamp };
 }
 
 function sameEvidence(left: FinalityEvidence, right: FinalityEvidence): boolean {

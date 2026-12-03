@@ -138,6 +138,23 @@ npm run preflight:poc
 
 O preflight usa o mesmo validador do runtime: exige segundo RPC explícito HTTPS, origem normalizada distinta e chave correspondente à tesouraria, além dos demais campos. Não consulta serviços nem certifica readiness de rede. No simulado nenhuma configuração externa é necessária. Não prossiga para o app Privy sem completar também o diagnóstico do passo 3.5.
 
+### Ambiente e modo dos comandos
+
+Execute os comandos na raiz do projeto. O loader oficial `@next/env` usa shell > `.env.<modo>.local` > `.env.local` > `.env.<modo>` > `.env`; no modo `test`, ignora `.env.local`. Shell também vence os arquivos durante expansão de variáveis. Não deixe um override de desenvolvimento contradizer a configuração inspecionada.
+
+Para desenvolvimento, use o mesmo terminal e modo em todos os passos:
+
+```sh
+export NODE_ENV=development
+npm run preflight:poc
+npm run diagnose:sepolia
+npm run dev
+```
+
+Para produção, use `export NODE_ENV=production`, depois os mesmos checks e `npm run build` / `npm run start`. Não execute diagnóstico de rede sem autorização. O preflight é offline; o diagnóstico é somente leitura, mas contata serviços.
+
+No PowerShell, use `$env:NODE_ENV = "development"` (ou `"production"`), seguido de `npm.cmd run preflight:poc`, `npm.cmd run diagnose:sepolia` e `npm.cmd run dev` (ou `npm.cmd run build` / `npm.cmd run start`). O modo deve coincidir também no build e startup. A suíte de integração seleciona desenvolvimento por padrão apesar do modo test do Vitest; produção precisa ser explícita.
+
 Configure também `MB_RESERVATION_SIGNING_KEY_PATH` e `MB_RESERVATION_VERIFY_KEY_PATH` com o par local criado no modo simulado. Com o servidor parado, faça o binding do banco Privy, sem transações de rede:
 
 ```bash
@@ -208,6 +225,12 @@ Confirmar ou atribuir falha on-chain exige evidência semântica concordante e r
 Os três usos de `POC_OBSERVATION_TIMEOUT_MS` (15 min) são: preparação durável interrompida em `processing` sem bytes/hash, comprovadamente pré-envio, expira desde a criação com estorno; observação vencida desde `submittedAt` (ou criação histórica) fica `unknown`/reserva mantida; após o limite AA, espaça a nova observação. `POC_SIGNATURE_TIMEOUT_MS` (10 min) expira só espera durável por assinatura não recebida. Fila já assinada não é preparação interrompida nem espera por assinatura. Depois de possível envio, timeout não estorna: falha precisa ser atribuída e finalizada. Legado ambíguo permanece reservado/manual mesmo sem hash; `timeout` com estorno fictício é só simulado.
 
 O token é fixado por operação; mudar configuração não redireciona histórico. Candidato atual e histórico inconclusivo de bundle são privados e preservados em substituições/reinícios/migrações. Se as chaves originais do emissor faltarem temporariamente, restaure-as com o binding existente: recuperação autenticada retoma fase elegível, payloads e observação preservando clocks/proveniência, sem reviver envio legado. Token irrecuperável fica manual, sem liquidação, estorno ou transmissão automática.
+
+Na produção, a devolução verifica chain ID, bytecode e seis decimais do token fixado antes de oferecer assinatura e guarda prova privada. AA com essa prova não depende de nova leitura primária do token no preflight; sem ela, valida antes do claim e grava o resultado com ele. Não se infere prova de ACK/status. A recuperação cobre fases bloqueadas antigas e novas; restaure o par original sem trocar binding/banco. Localizadores descobertos são gravados antes de aguardar leitores; não há garantia de recuperar dicas nunca capturadas. `submitted` com ACK e receipt abaixo do checkpoint comum `safe` é inconclusivo tanto quanto `unknown`: reserva intacta e sem crédito/`settledAt`, mesmo se o saldo externo já refletir mineração.
+
+Quando há fase salva, a recuperação a reutiliza. No predecessor sem backup de fase, o registro `unknown` bloqueado no sentinela só retoma observação se um hash durável específico da direção atribuir a operação. Preserva horários e tentativas; trabalho sem assinatura ou em voo sem hash, cuja fase seja ambígua, permanece manual, sem recriar assinatura nem estornar.
+
+Em um perfil de usuário novo, prepare também o CRS público usado pelo SDK ZK antes da apresentação. O cache de parâmetros públicos não contém segredos; não copie chaves privadas nem bancos para suprir esse preparo.
 
 O certificado de reserva autentica a captura assinada, protege os dados públicos e prova a relação privada vinculada ao `expected` previamente confiado. Não prova solvência, reservas bancárias, passivos completos, liquidação on-chain, identidade econômica, honestidade do servidor antes de assinar ou auditoria formal.
 

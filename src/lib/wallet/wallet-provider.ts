@@ -21,6 +21,8 @@ export interface PersistedOperation {
   toAddress: string | null;
   /** Contrato fixado na reserva; legado indeterminado nunca pode transmitir ou liquidar. */
   token: string | null;
+  /** Proveniência privada de validação do contrato; ausente em operações históricas. */
+  tokenValidated?: boolean;
   /** Hash da transação Sepolia: da tesouraria (mb_to_wallet) ou do bundle que incluiu a UserOperation. */
   txHash: string | null;
   /** Localizador privado de bundle, ainda sem prova independente de liquidação. */
@@ -47,13 +49,15 @@ export type SubmitResult =
   /** Envio on-chain feito pelo servidor (tesouraria); ainda não verificado. */
   | { status: "submitted"; txHash: string; signedPayload?: string }
   /** O usuário precisa assinar a UserOperation no browser e informar o `userOpHash`. */
-  | { status: "awaiting_user_signature" };
+  | { status: "awaiting_user_signature"; tokenValidated?: true };
 
 /** Somente decisões terminais promovem um hash público; candidatos pending ficam no ledger privado. */
 export type ObservationResult =
   | { status: "confirmed"; txHash?: string }
   | { status: "failed"; reason: string; txHash?: string }
   | { status: "pending"; candidateTxHash?: string };
+
+export type BroadcastPreflightResult = { tokenValidated: true } | void;
 
 /**
  * Fronteira entre o ledger e o transporte (simulado ou Sepolia).
@@ -65,11 +69,10 @@ export interface WalletProvider {
   activate(accountId: string): string | Promise<string>;
   route(direction: Direction, walletAddress: string, amountCents: bigint): TransferRoute;
   submit(operation: PersistedOperation, now: number): Promise<SubmitResult> | SubmitResult;
-  initialize?(): Promise<void>;
   /** Somente leitura; indisponibilidade não consome uma tentativa de transmissão. */
-  preflightBroadcast?(operation: PersistedOperation, signedPayload: string): Promise<void>;
+  preflightBroadcast?(operation: PersistedOperation, signedPayload: string): Promise<BroadcastPreflightResult>;
   broadcast?(operation: PersistedOperation, signedPayload: string): Promise<void>;
-  observe(operation: PersistedOperation, now: number): Promise<ObservationResult> | ObservationResult;
+  observe(operation: PersistedOperation, now: number, persistCandidate: (txHash: string) => void): Promise<ObservationResult> | ObservationResult;
   signatureRequest(operation: PersistedOperation): SignatureRequest | null;
 }
 

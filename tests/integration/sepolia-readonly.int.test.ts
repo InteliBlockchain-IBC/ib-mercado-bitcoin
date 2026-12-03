@@ -10,6 +10,7 @@ import {
   ENTRY_POINT_V06,
   pimlicoBundlerUrl,
   readRpcUpstreams,
+  readConfirmationRpcConfig,
   verifyTransfer,
   deriveSmartAccountAddress,
   type ExpectedTransfer,
@@ -20,7 +21,10 @@ import { env, findTreasuryTransfer, missingEnv, READ_ENV, sepoliaPublicClient, t
 
 type Hex = `0x${string}`;
 const SEPOLIA_CHAIN_ID = 11_155_111;
+const explicitlyEnabled = process.env.POC_INTEGRATION_READ === "1" || process.env.POC_INTEGRATION_WRITE === "1";
 const missing = missingEnv(READ_ENV);
+if (explicitlyEnabled && missing.length > 0) throw new Error(`Configuração de integração ausente: ${missing.join(", ")}`);
+if (explicitlyEnabled || missing.length === 0) readConfirmationRpcConfig(process.env);
 if (missing.length > 0) console.warn(`[integração] suíte somente leitura pulada; ausentes: ${missing.join(", ")}`);
 
 const randomAddress = (): Hex => privateKeyToAccount(generatePrivateKey()).address;

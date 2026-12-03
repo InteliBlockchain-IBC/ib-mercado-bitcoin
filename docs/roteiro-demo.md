@@ -29,6 +29,8 @@ Endereço do Mock USDC (6 decimais): `0xbfc1B31e08B80383717FfB71Fc82a68c06Bb4f7d
 
 Esses checks observam readiness naquele instante, não garantem liquidação futura nem autenticam Privy. Alias da mesma origem (case, ponto final DNS, porta 443, credenciais/caminho) não contam como segundo leitor. Não prossiga com falha no diagnóstico; escolha fontes com `safe` e consulta canônica por número.
 
+Use o mesmo modo Next nos checks e no app: em PowerShell, `$env:NODE_ENV = "development"` antes de `npm.cmd run preflight:poc`, `npm.cmd run diagnose:sepolia` e `npm.cmd run dev`; produção usa `"production"` também no build/start. Shell vence `.env.<modo>.local`, `.env.local`, `.env.<modo>` e `.env`, nessa ordem (`test` ignora `.env.local`). Veja [o guia](reproduzir-localmente.md#ambiente-e-modo-dos-comandos). Em perfil novo, prepare previamente o CRS público do SDK ZK; não improvise copiando material privado.
+
 Faça o ensaio com o **mesmo e-mail demo e o mesmo usuário Privy** da apresentação: assim a smart account já está implantada e financiada, e o login Privy por código de e-mail não vira surpresa.
 
 ### 15 minutos antes (T-15 min)
@@ -99,6 +101,7 @@ A retomada da seção 5 configura `POC_SIGNATURE_TIMEOUT_MS=60000` somente para 
 **Dizer:**
 - "O navegador assina e registra a UserOperation no endpoint da transferência. O servidor persiste o payload e calcula o hash antes do worker enviar ao bundler; credenciais não saem do servidor."
 - "O bundler só aponta um possível bundle. Candidato atual e histórico inconclusivo ficam privados e persistem após substituição/reinício; todos são observados antes de depender do bundler. Os RPCs precisam concordar no `handleOps` completo e nos eventos ordenados; o `Transfer` pertence ao segmento alvo exato. Só decisão terminal verificada publica o hash."
+- "O servidor verifica o token fixado antes de oferecer assinatura; a prova fica privada. AA reutiliza essa validação durável, ou a faz antes do claim se faltar. Descoberta persiste a dica antes de aguardar RPCs; isso não recupera uma dica jamais capturada."
 - "Sem paymaster: a smart account pagou o gas com ETH de teste — repare no saldo de gas no card."
 
 ### 3.4 Comprovante privado da reserva
@@ -145,6 +148,8 @@ Use apenas ambiente de teste dedicado e uma condição pré-ensaiada que faça a
 
 **Não confundir:**
 - Erro durante broadcast, falta de ACK, RPC indisponível ou receipt inconclusivo não provam ausência de envio: manter reserva em `submitted`/`unknown`.
+- Antes do checkpoint comum `safe`, um ACK/receipt minerado pode continuar `submitted`; depois do prazo pode ficar `unknown`. Ambos mantêm ledger e reserva, sem `settledAt`; não prometa saldo externo inalterado.
+- Ao demonstrar recuperação, preserve SQLite/binding e restaure as chaves originais: tanto fases bloqueadas antigas quanto novas retomam só a fase comprovada, sem novo orçamento; legado ambíguo continua manual.
 - Falha on-chain só estorna se atribuída à operação e finalizada nos dois leitores; revert genérico do bundle não basta.
 - Legado com token indeterminado ou vínculo de falha ambíguo exige reconciliação manual, sem liquidação, estorno ou transmissão automática.
 - O `timeout` do laboratório simulado estorna dados fictícios; não representa expiração de transação real.

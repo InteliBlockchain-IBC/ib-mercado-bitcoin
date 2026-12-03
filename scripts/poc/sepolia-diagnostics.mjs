@@ -110,8 +110,10 @@ export async function runDiagnostics({
 }
 
 if (isMainScript(import.meta.url)) {
-  loadEnvFiles();
-  try { if (!await runDiagnostics()) process.exitCode = 1; }
+  try {
+    loadEnvFiles();
+    if (!await runDiagnostics()) process.exitCode = 1;
+  }
   catch {
     console.error("FAIL  erro inesperado no diagnóstico; nenhum detalhe do provedor exibido.");
     process.exitCode = 1;

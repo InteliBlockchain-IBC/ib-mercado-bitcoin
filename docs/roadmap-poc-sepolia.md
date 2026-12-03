@@ -15,6 +15,8 @@
 | ZK | Captura assinada, integridade pública, relação privada e vínculo ao `expected` previamente confiado; verificador independente sem SQLite/chave privada. |
 | Validação | Resultados da revisão atual registrados separadamente de evidência histórica; CI Linux e Windows não presumidos verdes. |
 
+A devolução valida o token fixado antes de oferecer assinatura e guarda proveniência privada; o preflight AA só repete chain/bytecode/decimais se faltar essa prova, persistindo-a com o claim. Descoberta grava localizadores antes de aguardar leitores; a garantia cobre dicas já capturadas, não histórico perdido antes da descoberta. Recuperação autenticada cobre fases bloqueadas do esquema predecessor e novas. Até o checkpoint comum `safe`, ACK/mineração ainda podem deixar `submitted` ou `unknown`, sempre com reserva retida e sem crédito; o saldo externo não precisa permanecer imóvel.
+
 ### Publicação e demonstração
 
 - O PR #2 já foi integrado. A próxima publicação será uma nova PR contra `main`, somente após os gates da revisão atual; não há nova URL registrada aqui.

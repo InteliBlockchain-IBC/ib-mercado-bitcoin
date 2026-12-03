@@ -1,8 +1,9 @@
 import { describe, expect, it } from "vitest";
-import { createPublicClient, custom, encodeAbiParameters, encodeEventTopics, encodeFunctionData, keccak256, parseAbi } from "viem";
+import { custom, encodeAbiParameters, encodeEventTopics, encodeFunctionData, keccak256, parseAbi } from "viem";
 import { entryPoint06Abi } from "viem/account-abstraction";
 import {
   ENTRY_POINT_V06, encodeTransferCall, mockUsdcAbi, verifyTransfer,
+  createConfirmationClient,
   type ExpectedTransfer, type ReceiptBlock, type ReceiptReader, type ReceiptTransaction, type TransferReceipt,
 } from "../../src/lib/chain/index.ts";
 
@@ -172,21 +173,21 @@ function rawSignatureReader(opts: {
   rpcBlock?: Record<string, unknown>;
   safe?: Block;
   canonicalBlocks?: Record<string, Partial<Block> | null>;
+  logs?: Log[];
 } = {}): ReceiptReader {
   const type = opts.legacy ? "0x0" : opts.authorization ? "0x4" : "0x2";
-  const logs: Log[] = opts.status === "reverted" ? [] : [
+  const logs: Log[] = opts.logs ?? (opts.status === "reverted" ? [] : [
     transferLog(),
     ...(opts.extraLogData === undefined ? [] : [{ address: OTHER_TOKEN, topics: [OTHER_HASH], data: opts.extraLogData }]),
-  ];
-  const client = createPublicClient({
-    transport: custom({
+  ]);
+  const client = createConfirmationClient("https://synthetic.invalid", custom({
       async request({ method, params }) {
         if (method === "eth_chainId") return "0xaa36a7";
         if (method === "eth_getTransactionByHash") return {
           hash: HASH, blockHash: BLOCK_HASH, blockNumber: "0x2a", transactionIndex: "0x0",
           from: FROM, to: TOKEN, input: encodeTransferCall(TO, 1_000_000n),
           nonce: "0x0", value: "0x0", gas: "0x186a0", chainId: "0xaa36a7", type,
-          maxFeePerGas: "0x2", maxPriorityFeePerGas: "0x1", gasPrice: "0x2", accessList: [],
+          maxFeePerGas: opts.legacy ? undefined : "0x2", maxPriorityFeePerGas: opts.legacy ? undefined : "0x1", gasPrice: "0x2", accessList: [],
           r: opts.r ?? "0x1", s: opts.s ?? "0xa",
           ...(opts.omitV ? {} : { v: opts.v ?? (opts.legacy ? "0x1546d71" : "0x0") }),
           ...(opts.legacy ? {} : { yParity: "0x0" }),
@@ -230,8 +231,7 @@ function rawSignatureReader(opts: {
         }
         throw new Error("Unexpected synthetic RPC method");
       },
-    }, { retryCount: 0 }),
-  });
+    }, { retryCount: 0 }));
   return {
     getChainId: () => client.getChainId(),
     getTransaction: (args) => client.getTransaction(args),
@@ -395,7 +395,6 @@ describe("verifyTransfer: independent sources and safe finality", () => {
   });
 
   it.each([
-    ["state root", { root: HASH }, { root: OTHER_HASH }],
     ["block timestamp", { blockTimestamp: 1_700_000_000n }, { blockTimestamp: 1_700_000_001n }],
   ] satisfies [string, Partial<TransferReceipt>, Partial<TransferReceipt>][])("compares present optional %s and rejects uncorroborated absence", async (_name, original, changed) => {
     for (const status of ["success", "reverted"] as const) {
@@ -520,9 +519,7 @@ describe("verifyTransfer: malformed evidence never becomes terminal", () => {
 
   it.each([
     ["missing from", { from: undefined }],
-    ["missing to", { to: undefined }],
     ["missing transaction index", { transactionIndex: undefined }],
-    ["missing type", { type: undefined }],
     ["missing gas used", { gasUsed: undefined }],
     ["missing cumulative gas", { cumulativeGasUsed: undefined }],
     ["missing effective gas price", { effectiveGasPrice: undefined }],
@@ -855,6 +852,43 @@ describe("verifyTransfer: signature quantities through the real viem RPC formatt
     ], expected)).resolves.toEqual({ status: "pending" });
   });
 
+  it.each(["success", "reverted"] as const)("derives only absent receipt type/to for %s", async (status) => {
+    const sparse = rawSignatureReader({ status, rpcReceipt: { to: undefined, type: undefined } });
+    await expect(verifyTransfer([rawSignatureReader({ status }), sparse], expected))
+      .resolves.toMatchObject({ status: status === "success" ? "confirmed" : "failed" });
+    for (const rpcReceipt of [{ to: null }, { to: STRANGER }, { type: null }, { type: "0x0" }, { root: HASH }]) {
+      await expect(verifyTransfer([
+        rawSignatureReader({ status, rpcReceipt }), rawSignatureReader({ status, rpcReceipt }),
+      ], expected)).resolves.toEqual({ status: "pending" });
+    }
+  });
+  it.each([true, false])("derives absent receipt metadata for real formatted AA success=%s", async (success) => {
+    const logs = [beforeExecutionLog(), ...(success ? [transferLog()] : []), userOperationEventLog({ success })];
+    const options = {
+      logs,
+      rpcTransaction: { from: BUNDLER, to: ENTRY_POINT_V06, input: HANDLE_OPS_INPUT },
+      rpcReceipt: { from: BUNDLER, to: undefined, type: undefined },
+    };
+    await expect(verifyTransfer([rawSignatureReader(options), rawSignatureReader(options)], expectedUserOperation))
+      .resolves.toMatchObject(success ? { status: "confirmed" } : { status: "failed", failureEvidence: "user_operation" });
+    for (const changed of [{ to: null }, { type: null }, { root: HASH }]) {
+      const invalid = { ...options, rpcReceipt: { ...options.rpcReceipt, ...changed } };
+      await expect(verifyTransfer([rawSignatureReader(invalid), rawSignatureReader(invalid)], expectedUserOperation))
+        .resolves.toEqual({ status: "pending" });
+    }
+  });
+  it.each([
+    { maxFeePerGas: "0x1" },
+    { accessList: [{ address: TOKEN, storageKeys: [HASH] }] },
+  ])("retains legacy contradictions discarded by default formatter: %j", async (rpcTransaction) => {
+    for (const status of ["success", "reverted"] as const) {
+      const options = { legacy: true, status, rpcTransaction };
+      await expect(verifyTransfer([rawSignatureReader(options), rawSignatureReader(options)], expected))
+        .resolves.toEqual({ status: "pending" });
+    }
+  });
+
+
   it.each(["success", "reverted"] as const)("normalizes the complete optional/derived provider inventory for %s", async (status) => {
     const rich = rawSignatureReader({
       status,
@@ -909,6 +943,15 @@ describe("verifyTransfer: signature quantities through the real viem RPC formatt
     ["missing required signature", { rpcTransaction: { r: undefined } }],
     ["missing typed chain", { rpcTransaction: { chainId: undefined } }],
     ["missing required access list", { rpcTransaction: { accessList: undefined } }],
+    ["missing required recipient", { rpcTransaction: { to: undefined } }],
+    ["typed null effective price", { rpcTransaction: { gasPrice: null } }],
+    ["missing receipt status", { rpcReceipt: { status: undefined } }],
+    ["missing receipt from", { rpcReceipt: { from: undefined } }],
+    ["missing receipt logs", { rpcReceipt: { logs: undefined } }],
+    ["missing receipt gas used", { rpcReceipt: { gasUsed: undefined } }],
+    ["missing receipt cumulative gas", { rpcReceipt: { cumulativeGasUsed: undefined } }],
+    ["missing receipt effective price", { rpcReceipt: { effectiveGasPrice: undefined } }],
+    ["missing receipt transaction index", { rpcReceipt: { transactionIndex: undefined } }],
   ])("keeps conflicting or incomplete formatter evidence pending: %s", async (_name, options) => {
     await expect(verifyTransfer([rawSignatureReader(), rawSignatureReader(options)], expected))
       .resolves.toEqual({ status: "pending" });
@@ -969,7 +1012,7 @@ describe("verifyTransfer: signature quantities through the real viem RPC formatt
   it.each(["0x1", "0x3"] as const)("retains required signed fields for supported typed format %s", async (type) => {
     const rpcTransaction = type === "0x3"
       ? { type, maxFeePerBlobGas: "0x2", blobVersionedHashes: [HASH] }
-      : { type };
+      : { type, maxFeePerGas: undefined, maxPriorityFeePerGas: undefined };
     const rpcReceipt = type === "0x3"
       ? { type, blobGasUsed: "0x20000", blobGasPrice: "0x1" }
       : { type };

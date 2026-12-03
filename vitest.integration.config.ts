@@ -1,12 +1,10 @@
 // Suíte de integração Sepolia (rede real). Não faz parte de `npm test`.
 // Uso: npm run test:integration            (somente leitura)
 //      POC_INTEGRATION_WRITE=1 npm run test:integration   (inclui o teste que gasta gas da tesouraria)
-// As variáveis vêm do ambiente, de .env.local e de .env (sem sobrescrever e sem imprimir valores);
-// testes cujo ambiente está incompleto são pulados.
+// A configuração segue a precedência Next do modo pretendido (development por padrão;
+// NODE_ENV=production para produção). Opt-in com configuração inválida falha sem consultar RPC.
 import { defineConfig } from "vitest/config";
-import { loadTestEnv } from "./tests/integration/load-env.ts";
-
-loadTestEnv();
+import "./tests/integration/load-env.ts";
 
 export default defineConfig({
   test: {
