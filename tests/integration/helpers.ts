@@ -1,5 +1,5 @@
 // Utilitários da suíte de integração Sepolia (rede real). Nunca imprime valores de variáveis:
-// ALCHEMY_RPC_URL e a URL do Pimlico embutem chaves de API.
+// ALCHEMY_RPC_URL, CONFIRMATION_RPC_URL e a URL do Pimlico podem embutir chaves de API.
 import { createPublicClient, custom, decodeEventLog, http, isAddressEqual, parseAbiItem, type PublicClient } from "viem";
 import { sepolia } from "viem/chains";
 import { mockUsdcAbi } from "../../src/lib/chain/index.ts";
@@ -64,6 +64,7 @@ export interface HistoricalTransfer {
   to: Hex;
   value: bigint;
   blockNumber: bigint;
+  blockHash: Hex;
 }
 
 const TRANSFER_EVENT = parseAbiItem("event Transfer(address indexed from, address indexed to, uint256 value)");
@@ -124,12 +125,15 @@ export async function findTreasuryTransfer(
   if (!txHash) return null;
 
   const receipt = await client.getTransactionReceipt({ hash: txHash });
+  if (throughBlock !== undefined && receipt.blockNumber > throughBlock) {
+    throw new Error("RPC retornou uma transferência além do limite histórico safe solicitado.");
+  }
   for (const log of receipt.logs) {
     if (!isAddressEqual(log.address, token)) continue;
     try {
       const { args } = decodeEventLog({ abi: mockUsdcAbi, eventName: "Transfer", topics: log.topics as [Hex, ...Hex[]], data: log.data, strict: true });
       if (isAddressEqual(args.from, treasury)) {
-        return { txHash, from: args.from, to: args.to, value: args.value, blockNumber: receipt.blockNumber };
+        return { txHash, from: args.from, to: args.to, value: args.value, blockNumber: receipt.blockNumber, blockHash: receipt.blockHash };
       }
     } catch {
       continue;

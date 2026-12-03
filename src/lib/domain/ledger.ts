@@ -72,14 +72,21 @@ const TRANSFERS_COLUMNS = `
   signed_payload TEXT,
   broadcast_attempts INTEGER NOT NULL DEFAULT 0 CHECK(broadcast_attempts >= 0),
   broadcast_budget_known INTEGER NOT NULL DEFAULT 0 CHECK(broadcast_budget_known IN (0, 1)),
+  broadcast_state TEXT CHECK(broadcast_state IS NULL OR broadcast_state IN ('queued', 'attempted', 'acknowledged', 'observed')),
   UNIQUE(account_id, idempotency_key)
 `;
 const TRANSFER_COLUMN_NAMES = [
   "id", "account_id", "direction", "amount_cents", "status", "outcome", "simulation_id", "hash", "user_op_hash",
   "failure_reason", "created_at", "settles_at", "settled_at", "idempotency_key", "tx_hash", "wallet_address",
   "from_address", "to_address", "amount_units", "submitted_at", "signed_payload", "broadcast_attempts",
-  "candidate_tx_hash", "token_address", "broadcast_budget_known",
+  "candidate_tx_hash", "token_address", "broadcast_budget_known", "broadcast_state",
 ];
+
+/** Evidência privada acompanha a transferência inclusive durante reconstruções do pai. */
+const PRIVATE_TRANSFER_TABLES = [
+  { name: "transfer_candidates", columns: "transfer_id TEXT NOT NULL REFERENCES transfers(id) ON DELETE CASCADE, tx_hash TEXT NOT NULL, PRIMARY KEY(transfer_id, tx_hash)" },
+  { name: "transfer_token_recovery", columns: "transfer_id TEXT PRIMARY KEY REFERENCES transfers(id) ON DELETE CASCADE, status TEXT NOT NULL, settles_at INTEGER NOT NULL, failure_reason TEXT" },
+] as const;
 
 export function normalizeEmail(value: unknown): string {
   if (typeof value !== "string" || value.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value.trim())) {
@@ -238,6 +245,7 @@ export class Ledger {
 
       if (table && !upToDate) {
         const evidence = this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='reservation_evidence'").get();
+        const privateTables = PRIVATE_TRANSFER_TABLES.filter(({ name }) => this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(name));
         const source = TRANSFER_COLUMN_NAMES.map((name) => {
           if (name === "broadcast_budget_known") {
             return columns.has(name) && columns.has("broadcast_attempts")
@@ -255,6 +263,7 @@ export class Ledger {
           DROP INDEX IF EXISTS transfers_direct_tx_hash_unique;
           DROP INDEX IF EXISTS transfers_open_due;
           ${evidence ? "ALTER TABLE reservation_evidence RENAME TO reservation_evidence_legacy;" : ""}
+          ${privateTables.map(({ name }) => `ALTER TABLE ${name} RENAME TO ${name}_legacy;`).join("\n")}
           ALTER TABLE transfers RENAME TO transfers_legacy;
           CREATE TABLE transfers (${TRANSFERS_COLUMNS});
           INSERT INTO transfers(${TRANSFER_COLUMN_NAMES.join(", ")})
@@ -262,14 +271,26 @@ export class Ledger {
           ${evidence ? `CREATE TABLE reservation_evidence (${RESERVATION_EVIDENCE_COLUMNS});
             INSERT INTO reservation_evidence SELECT transfer_id,capture,certificate FROM reservation_evidence_legacy;
             DROP TABLE reservation_evidence_legacy;` : ""}
+          ${privateTables.map(({ name, columns }) => `CREATE TABLE ${name} (${columns});
+            INSERT INTO ${name} SELECT * FROM ${name}_legacy;
+            DROP TABLE ${name}_legacy;`).join("\n")}
           DROP TABLE transfers_legacy;
           CREATE INDEX transfers_account_created ON transfers(account_id, created_at DESC);
         `);
       }
       this.bindDatabaseMode();
+      for (const { name, columns: definition } of PRIVATE_TRANSFER_TABLES) {
+        this.db.exec(`CREATE TABLE IF NOT EXISTS ${name} (${definition})`);
+      }
 
       // Um hash AA antigo é somente um localizador privado, nunca evidência pública.
       this.db.exec(`
+        INSERT OR IGNORE INTO transfer_candidates(transfer_id, tx_hash)
+          SELECT id, lower(tx_hash) FROM transfers
+          WHERE direction = 'wallet_to_mb' AND user_op_hash IS NOT NULL
+            AND status IN ('processing', 'awaiting_user_signature', 'submitted', 'unknown')
+            AND tx_hash IS NOT NULL AND candidate_tx_hash IS NOT NULL
+            AND lower(tx_hash) <> lower(candidate_tx_hash);
         UPDATE transfers SET candidate_tx_hash = COALESCE(candidate_tx_hash, tx_hash), tx_hash = NULL
         WHERE direction = 'wallet_to_mb'
           AND user_op_hash IS NOT NULL
@@ -291,9 +312,16 @@ export class Ledger {
           catch { /* Ausência de evidência autenticada exige conciliação, nunca configuração atual. */ }
           if (token) this.statement("UPDATE transfers SET token_address = ? WHERE id = ?").run(token, row.id);
         }
-        this.statement(`UPDATE transfers SET status = 'unknown', failure_reason = ?, settles_at = ?
-          WHERE token_address IS NULL AND status IN ${OPEN_STATUSES}`)
-          .run("Contrato histórico indeterminado. A reserva exige conciliação manual.", PENDING_SETTLES_AT);
+        this.db.exec(`
+          UPDATE transfers SET
+            status = (SELECT status FROM transfer_token_recovery WHERE transfer_id = transfers.id),
+            settles_at = (SELECT settles_at FROM transfer_token_recovery WHERE transfer_id = transfers.id),
+            failure_reason = (SELECT failure_reason FROM transfer_token_recovery WHERE transfer_id = transfers.id)
+          WHERE token_address IS NOT NULL AND status IN ${OPEN_STATUSES}
+            AND id IN (SELECT transfer_id FROM transfer_token_recovery);
+          DELETE FROM transfer_token_recovery WHERE transfer_id IN (SELECT id FROM transfers WHERE token_address IS NOT NULL);
+        `);
+        this.blockUnknownTokens();
       }
       this.db.exec("COMMIT");
     } catch (error) {
@@ -567,8 +595,8 @@ export class Ledger {
         this.statement("UPDATE transfers SET simulation_id = ?, user_op_hash = ?, settles_at = ? WHERE id = ? AND status = 'processing'")
           .run(submitted.simulationId, submitted.userOpHash, BigInt(submitted.settlesAt), reserved.transferId);
       } else if (submitted.status === "submitted") {
-        this.statement("UPDATE transfers SET status = ?, tx_hash = ?, signed_payload = ?, submitted_at = ?, settles_at = ? WHERE id = ? AND status = 'processing'")
-          .run(submitted.signedPayload ? "unknown" : "submitted", submitted.txHash.toLowerCase(), submitted.signedPayload ?? null, BigInt(now), BigInt(now), reserved.transferId);
+        this.statement("UPDATE transfers SET status = ?, tx_hash = ?, signed_payload = ?, broadcast_state = ?, submitted_at = ?, settles_at = ? WHERE id = ? AND status = 'processing'")
+          .run(submitted.signedPayload ? "unknown" : "submitted", submitted.txHash.toLowerCase(), submitted.signedPayload ?? null, submitted.signedPayload ? "queued" : null, BigInt(now), BigInt(now), reserved.transferId);
       } else {
         this.statement("UPDATE transfers SET status = 'awaiting_user_signature' WHERE id = ? AND status = 'processing'")
           .run(reserved.transferId);
@@ -618,8 +646,8 @@ export class Ledger {
         throw new BridgeError("DUPLICATE_USER_OP_HASH", "Este hash já está vinculado a outra transferência.", 409);
       }
       const simulationId = signedPayload ? `${DURABLE_PENDING_PREFIX}${transferId}` : String(row.simulation_id);
-      this.statement("UPDATE transfers SET status = ?, simulation_id = ?, user_op_hash = ?, signed_payload = ?, broadcast_attempts = 0, broadcast_budget_known = ?, submitted_at = ?, settles_at = ? WHERE id = ?")
-        .run(signedPayload ? "unknown" : "submitted", simulationId, userOpHash, signedPayload ?? null, signedPayload ? 1 : 0, BigInt(now), BigInt(now), transferId);
+      this.statement("UPDATE transfers SET status = ?, simulation_id = ?, user_op_hash = ?, signed_payload = ?, broadcast_state = ?, broadcast_attempts = 0, broadcast_budget_known = ?, submitted_at = ?, settles_at = ? WHERE id = ?")
+        .run(signedPayload ? "unknown" : "submitted", simulationId, userOpHash, signedPayload ?? null, signedPayload ? "queued" : null, signedPayload ? 1 : 0, BigInt(now), BigInt(now), transferId);
       return this.state(accountId);
     });
   }
@@ -682,10 +710,21 @@ export class Ledger {
     }
   }
 
+  /** Guarda a fase original uma única vez; restaurar a chave não renova prazos nem orçamento. */
+  private blockUnknownTokens(): void {
+    this.db.exec(`
+      INSERT OR IGNORE INTO transfer_token_recovery(transfer_id, status, settles_at, failure_reason)
+        SELECT id, status, settles_at, failure_reason FROM transfers
+        WHERE token_address IS NULL AND status IN ${OPEN_STATUSES};
+    `);
+    this.statement(`UPDATE transfers SET status = 'unknown', failure_reason = ?, settles_at = ?
+      WHERE token_address IS NULL AND status IN ${OPEN_STATUSES}`)
+      .run("Contrato histórico indeterminado. A reserva exige conciliação manual.", PENDING_SETTLES_AT);
+  }
+
   private async processRow(row: Row, now: number): Promise<void> {
     if (this.mode === "privy" && row.token_address === null) {
-      this.statement(`UPDATE transfers SET status = 'unknown', failure_reason = ?, settles_at = ? WHERE id = ? AND status IN ${OPEN_STATUSES}`)
-        .run("Contrato histórico indeterminado. A reserva exige conciliação manual.", PENDING_SETTLES_AT, String(row.id));
+      this.atomic(() => this.blockUnknownTokens());
       return;
     }
     const createdAt = Number(row.created_at);
@@ -706,7 +745,7 @@ export class Ledger {
       return;
     }
 
-    const operation = this.operation(row);
+    const operation = this.operation(row, null, true);
     let result: ObservationResult = { status: "pending" };
     let transportError: unknown;
     try { result = await this.provider.observe(operation, now); }
@@ -719,22 +758,33 @@ export class Ledger {
         return;
       }
       this.settle(row, result.status === "confirmed", result.status === "failed" ? result.reason : null, now,
-        OBSERVABLE_STATUSES, this.discoveredTxHash(row, result.txHash));
+        OBSERVABLE_STATUSES, this.discoveredTxHash(row, result.txHash), this.mode === "privy");
       return;
     }
     if (result.candidateTxHash && HASH_32.test(result.candidateTxHash)) {
-      this.statement(`UPDATE transfers SET candidate_tx_hash = ? WHERE id = ? AND status IN ('processing', 'submitted', 'unknown')`)
-        .run(result.candidateTxHash.toLowerCase(), operation.id);
+      const candidate = result.candidateTxHash.toLowerCase();
+      this.atomic(() => {
+        this.statement(`INSERT OR IGNORE INTO transfer_candidates(transfer_id, tx_hash)
+          SELECT id, candidate_tx_hash FROM transfers WHERE id = ? AND candidate_tx_hash IS NOT NULL
+            AND candidate_tx_hash <> ? AND status IN ('processing', 'submitted', 'unknown')`)
+          .run(operation.id, candidate);
+        this.statement(`UPDATE transfers SET candidate_tx_hash = ? WHERE id = ? AND status IN ('processing', 'submitted', 'unknown')`)
+          .run(candidate, operation.id);
+      });
     }
     // Observação e envio são independentes: um endpoint de receipts fora do ar não bloqueia o send autorizado.
-    if (typeof row.signed_payload === "string" && this.provider.broadcast && this.claimBroadcastAttempt(row, now)) {
+    if (typeof row.signed_payload === "string" && this.provider.broadcast) {
       try {
-        await this.provider.broadcast(operation, row.signed_payload);
+        await this.provider.preflightBroadcast?.(operation, row.signed_payload);
         if (this.closed) return;
-        // A tesouraria tem política própria. ACK AA não renova orçamento nem descarta bytes.
-        if (row.direction === "mb_to_wallet") {
-          this.statement(`UPDATE transfers SET signed_payload = NULL WHERE id = ? AND signed_payload = ? AND status IN ('submitted', 'unknown')`)
-            .run(operation.id, row.signed_payload);
+        if (this.claimBroadcastAttempt(row, now)) {
+          await this.provider.broadcast(operation, row.signed_payload);
+          if (this.closed) return;
+          // ACK não prova propagação, não renova orçamento e não descarta os bytes AA.
+          this.statement(`UPDATE transfers SET broadcast_state = 'acknowledged',
+              signed_payload = CASE WHEN direction = 'mb_to_wallet' THEN NULL ELSE signed_payload END
+            WHERE id = ? AND status IN ('submitted', 'unknown')`)
+            .run(operation.id);
         }
       } catch (error) { transportError = error; }
     }
@@ -767,12 +817,12 @@ export class Ledger {
    */
   private claimBroadcastAttempt(row: Row, now: number): boolean {
     if (row.direction !== "wallet_to_mb") {
-      return Number(this.statement(`UPDATE transfers SET settles_at = ?
+      return Number(this.statement(`UPDATE transfers SET settles_at = ?, broadcast_state = 'attempted'
         WHERE id = ? AND signed_payload = ? AND status IN ('submitted', 'unknown') AND settles_at <= ?`)
         .run(BigInt(now + OBSERVATION_BACKOFF_MS), String(row.id), row.signed_payload, BigInt(now)).changes) === 1;
     }
     const claimed = this.statement(`UPDATE transfers
-        SET broadcast_attempts = broadcast_attempts + 1,
+        SET broadcast_attempts = broadcast_attempts + 1, broadcast_state = 'attempted',
           settles_at = ?,
           signed_payload = CASE WHEN broadcast_attempts + 1 >= ? THEN NULL ELSE signed_payload END,
           status = CASE WHEN broadcast_attempts + 1 >= ? THEN 'unknown' ELSE status END
@@ -820,11 +870,12 @@ export class Ledger {
    * Liquidação atômica: a transição de status é feita primeiro e protegida pelo status atual;
    * o saldo só se move se esta chamada efetivamente mudou a linha (changes === 1).
    */
-  private settle(row: Row, confirmed: boolean, reason: string | null, now: number, from: readonly TransactionStatus[], txHash: string | null = null): void {
+  private settle(row: Row, confirmed: boolean, reason: string | null, now: number, from: readonly TransactionStatus[], txHash: string | null = null, observed = false): void {
     this.atomic(() => {
       const guard = from.map((status) => `'${status}'`).join(", ");
-      const settled = this.statement(`UPDATE transfers SET status = ?, failure_reason = ?, settled_at = ?, tx_hash = COALESCE(tx_hash, ?), signed_payload = NULL WHERE id = ? AND status IN (${guard})`)
-        .run(confirmed ? "confirmed" : "failed", reason, BigInt(now), txHash, String(row.id));
+      const settled = this.statement(`UPDATE transfers SET status = ?, failure_reason = ?, settled_at = ?, tx_hash = COALESCE(tx_hash, ?), signed_payload = NULL,
+        broadcast_state = CASE WHEN ? THEN 'observed' ELSE broadcast_state END WHERE id = ? AND status IN (${guard})`)
+        .run(confirmed ? "confirmed" : "failed", reason, BigInt(now), txHash, observed ? 1 : 0, String(row.id));
       if (Number(settled.changes) !== 1) return;
       const outbound = row.direction === "mb_to_wallet";
       const reserved = outbound ? "custodial_reserved" : "wallet_reserved";
@@ -869,7 +920,7 @@ export class Ledger {
     this.db.close();
   }
 
-  private operation(row: Row, ownerAddress: string | null = null): PersistedOperation {
+  private operation(row: Row, ownerAddress: string | null = null, includeCandidates = false): PersistedOperation {
     return {
       id: String(row.id),
       accountId: String(row.account_id),
@@ -885,6 +936,7 @@ export class Ledger {
       token: (row.token_address ?? null) as string | null,
       txHash: (row.tx_hash ?? null) as string | null,
       candidateTxHash: (row.candidate_tx_hash ?? null) as string | null,
+      ...(includeCandidates ? { candidateTxHistory: (this.statement("SELECT tx_hash FROM transfer_candidates WHERE transfer_id = ?").all(String(row.id)) as Row[]).map(candidate => String(candidate.tx_hash)) } : {}),
       userOpHash: (row.user_op_hash ?? null) as string | null,
       createdAt: Number(row.created_at),
       submittedAt: row.submitted_at === null || row.submitted_at === undefined ? null : Number(row.submitted_at),
@@ -904,6 +956,7 @@ export class Ledger {
       simulationOutcome: operation.outcome,
       simulationId: String(row.simulation_id),
       hash: txHash ?? (row.hash as string | null),
+      broadcastState: row.broadcast_state as Transaction["broadcastState"],
       txHash,
       explorerUrl: txHash ? `https://sepolia.etherscan.io/tx/${txHash}` : null,
       userOpHash: operation.userOpHash,

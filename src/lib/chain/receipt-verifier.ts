@@ -57,7 +57,7 @@ export interface ReceiptTransaction {
   from: Hex;
   blockHash: Hex | null;
   blockNumber: bigint | null;
-  blockTimestamp?: bigint;
+  blockTimestamp?: bigint | Hex | null;
   to: `0x${string}` | null;
   input: `0x${string}`;
   nonce: number;
@@ -65,7 +65,7 @@ export interface ReceiptTransaction {
   gas: bigint;
   transactionIndex: number | null;
   type: "legacy" | "eip2930" | "eip1559" | "eip4844" | "eip7702";
-  typeHex: Hex | null;
+  typeHex?: Hex | null;
   chainId?: number;
   gasPrice?: bigint;
   maxFeePerGas?: bigint;
@@ -92,6 +92,8 @@ export interface ReceiptReader {
 export interface ReceiptBlock {
   number: bigint | null;
   hash: Hex | null;
+  /** Optional header metadata corroborates provider-specific timestamp fields. */
+  timestamp?: bigint;
 }
 
 export interface TransferReceipt {
@@ -110,19 +112,19 @@ export interface TransferReceipt {
   logsBloom: Hex;
   blobGasUsed?: bigint;
   blobGasPrice?: bigint;
-  root?: Hex;
-  blockTimestamp?: bigint;
+  root?: Hex | null;
+  blockTimestamp?: bigint | Hex | null;
   logs: readonly ReceiptLog[];
 }
 
 export interface ReceiptLog {
   blockHash: Hex;
   blockNumber: bigint;
-  blockTimestamp?: bigint;
+  blockTimestamp?: bigint | null;
   logIndex: number;
   transactionHash: Hex;
   transactionIndex: number;
-  removed: boolean;
+  removed?: boolean;
   address: Hex;
   topics: readonly Hex[];
   data: Hex;
@@ -156,23 +158,49 @@ const transactionTypeHex = {
   legacy: "0x0", eip2930: "0x1", eip1559: "0x2", eip4844: "0x3", eip7702: "0x4",
 } as const;
 
+// Signed/required fields stay exact. Derived and inapplicable defaults are
+// compared separately, after validating every supplied value for coherence.
 const transactionFields = [
   "hash", "from", "to", "input", "blockHash", "blockNumber", "transactionIndex",
-  "nonce", "value", "gas", "type", "typeHex", "blockTimestamp", "chainId", "gasPrice", "maxFeePerGas",
-  "maxPriorityFeePerGas", "maxFeePerBlobGas", "blobVersionedHashes", "accessList",
-  // Signature scalars and authorizations have quantity-aware comparison below.
-  "v", "yParity",
+  "nonce", "value", "gas", "type",
 ] as const satisfies readonly (keyof ReceiptTransaction)[];
-const authorizationFields = ["address", "chainId", "nonce", "v", "yParity"] as const;
+const authorizationFields = ["address", "chainId", "nonce", "yParity"] as const;
 const receiptFields = [
   "status", "transactionHash", "blockHash", "blockNumber", "from", "to",
-  "contractAddress", "transactionIndex", "type", "gasUsed", "cumulativeGasUsed",
-  "effectiveGasPrice", "logsBloom", "blobGasUsed", "blobGasPrice", "root", "blockTimestamp",
+  "transactionIndex", "type", "gasUsed", "cumulativeGasUsed",
+  "effectiveGasPrice", "logsBloom",
 ] as const satisfies readonly (keyof TransferReceipt)[];
 const logFields = [
   "address", "topics", "data", "blockHash", "blockNumber", "transactionHash",
-  "transactionIndex", "logIndex", "removed", "blockTimestamp",
+  "transactionIndex", "logIndex",
 ] as const satisfies readonly (keyof ReceiptLog)[];
+const EMPTY_LIST: readonly never[] = [];
+const feeFields = ["maxFeePerGas", "maxPriorityFeePerGas", "maxFeePerBlobGas"] as const;
+
+function signatureParity(v: bigint): number | undefined {
+  if (v === 0n || v === 27n) return 0;
+  if (v === 1n || v === 28n) return 1;
+  return undefined;
+}
+
+function legacyChainId(v: bigint): bigint {
+  return v >= 35n ? (v - 35n) / 2n : 0n;
+}
+
+function optionalTimestamp(value: unknown): bigint | undefined | null {
+  if (value === undefined || value === null) return undefined;
+  // viem formats transaction/log timestamps, but preserves receipt timestamps
+  // as raw RPC quantities. Both describe the same containing block.
+  if (typeof value === "string" && /^0x[0-9a-f]+$/i.test(value)) return BigInt(value);
+  return isMinedBlock(value) ? value : null;
+}
+
+function mergeTimestamp(timestamp: bigint | undefined | null, value: unknown): bigint | undefined | null {
+  const other = optionalTimestamp(value);
+  if (timestamp === null || other === null
+    || (timestamp !== undefined && other !== undefined && timestamp !== other)) return null;
+  return timestamp ?? other;
+}
 
 function sameRpcValue(left: unknown, right: unknown): boolean {
   if (left === right) return true;
@@ -197,7 +225,7 @@ function sameAuthorizations(
   left: ReceiptTransaction["authorizationList"],
   right: ReceiptTransaction["authorizationList"],
 ): boolean {
-  if (left === undefined || right === undefined) return left === right;
+  if (left === undefined || right === undefined) return (left?.length ?? 0) === 0 && (right?.length ?? 0) === 0;
   return left.length === right.length && left.every((authorization, index) => {
     const other = right[index];
     return sameSignatureScalar(authorization.r, other.r) && sameSignatureScalar(authorization.s, other.s)
@@ -215,7 +243,6 @@ function coherentEvidence(receipt: TransferReceipt, transaction: ReceiptTransact
     || !isHash(receipt.blockHash) || !isHash(transaction.blockHash)
     || !sameRpcValue(receipt.blockHash, transaction.blockHash)
     || !isMinedBlock(receipt.blockNumber) || transaction.blockNumber !== receipt.blockNumber
-    || (transaction.blockTimestamp !== undefined && !isMinedBlock(transaction.blockTimestamp))
     || typeof transaction.from !== "string" || !isAddress(transaction.from, { strict: false })
     || (transaction.to !== null && (typeof transaction.to !== "string" || !isAddress(transaction.to, { strict: false })))
     || !isHexBytes(transaction.input)
@@ -223,14 +250,21 @@ function coherentEvidence(receipt: TransferReceipt, transaction: ReceiptTransact
     || !isMinedBlock(transaction.value) || !isMinedBlock(transaction.gas) || transaction.gas === 0n
     || typeof transaction.transactionIndex !== "number" || !Number.isSafeInteger(transaction.transactionIndex) || transaction.transactionIndex < 0
     || !Object.hasOwn(transactionTypeHex, transaction.type)
-    || ((transaction.typeHex !== null || transaction.type !== "legacy")
-      && (typeof transaction.typeHex !== "string" || !sameRpcValue(transaction.typeHex, transactionTypeHex[transaction.type])))
-    || (transaction.chainId !== undefined && transaction.chainId !== expected.chainId)
-    || (transaction.type !== "legacy" && transaction.chainId === undefined)
+    || (transaction.typeHex != null && (typeof transaction.typeHex !== "string"
+      || !/^0x[0-9a-f]+$/i.test(transaction.typeHex)
+      || BigInt(transaction.typeHex) !== BigInt(transactionTypeHex[transaction.type])))
+    || (transaction.chainId !== undefined && (!Number.isSafeInteger(transaction.chainId) || transaction.chainId < 0))
+    || (transaction.type !== "legacy" && transaction.chainId !== expected.chainId)
     || !isSignatureScalar(transaction.r) || !isSignatureScalar(transaction.s)
     || (transaction.v !== undefined && !isMinedBlock(transaction.v))
-    || (transaction.type === "legacy" && transaction.v === undefined)
-    || (transaction.type !== "legacy" && transaction.yParity !== 0 && transaction.yParity !== 1)
+    || (transaction.type === "legacy" && (transaction.v === undefined
+      || (transaction.v !== 27n && transaction.v !== 28n && transaction.v < 35n)
+      || (transaction.v >= 35n && legacyChainId(transaction.v) !== BigInt(expected.chainId))
+      || (transaction.chainId !== undefined && BigInt(transaction.chainId) !== legacyChainId(transaction.v))
+      || (transaction.yParity !== undefined && transaction.yParity !== (transaction.v >= 35n
+        ? Number((transaction.v - 35n) % 2n) : signatureParity(transaction.v)))))
+    || (transaction.type !== "legacy" && ((transaction.yParity !== 0 && transaction.yParity !== 1)
+      || (transaction.v !== undefined && signatureParity(transaction.v) !== transaction.yParity)))
     || !Array.isArray(receipt.logs)) return false;
   for (const field of ["gasPrice", "maxFeePerGas", "maxPriorityFeePerGas", "maxFeePerBlobGas"] as const) {
     if (transaction[field] !== undefined && !isMinedBlock(transaction[field])) return false;
@@ -238,19 +272,27 @@ function coherentEvidence(receipt: TransferReceipt, transaction: ReceiptTransact
   if (transaction.type === "legacy" || transaction.type === "eip2930") {
     if (transaction.gasPrice === undefined) return false;
   } else if (transaction.maxFeePerGas === undefined || transaction.maxPriorityFeePerGas === undefined) return false;
+  if ((transaction.type === "legacy" || transaction.type === "eip2930")
+    && ((transaction.maxFeePerGas ?? 0n) !== 0n || (transaction.maxPriorityFeePerGas ?? 0n) !== 0n)) return false;
+  if (transaction.type !== "legacy" && !Array.isArray(transaction.accessList)) return false;
   if (transaction.accessList !== undefined && (!Array.isArray(transaction.accessList)
     || !transaction.accessList.every((item) => item && isAddress(item.address, { strict: false })
       && Array.isArray(item.storageKeys) && item.storageKeys.every(isHash)))) return false;
+  if (transaction.type === "legacy" && transaction.accessList?.length) return false;
   if (transaction.blobVersionedHashes !== undefined && (!Array.isArray(transaction.blobVersionedHashes)
     || !transaction.blobVersionedHashes.every(isHash))) return false;
   if (transaction.type === "eip4844" && (transaction.maxFeePerBlobGas === undefined
     || !transaction.blobVersionedHashes?.length)) return false;
+  if (transaction.type !== "eip4844" && ((transaction.maxFeePerBlobGas ?? 0n) !== 0n
+    || (transaction.blobVersionedHashes?.length ?? 0) !== 0)) return false;
   if (transaction.authorizationList !== undefined && (!Array.isArray(transaction.authorizationList)
     || !transaction.authorizationList.every((item) => item && isAddress(item.address, { strict: false })
       && Number.isSafeInteger(item.chainId) && item.chainId >= 0
       && Number.isSafeInteger(item.nonce) && item.nonce >= 0
-      && isSignatureScalar(item.r) && isSignatureScalar(item.s) && (item.yParity === 0 || item.yParity === 1)))) return false;
+      && isSignatureScalar(item.r) && isSignatureScalar(item.s) && (item.yParity === 0 || item.yParity === 1)
+      && (item.v === undefined || (isMinedBlock(item.v) && signatureParity(item.v) === item.yParity))))) return false;
   if (transaction.type === "eip7702" && !transaction.authorizationList?.length) return false;
+  if (transaction.type !== "eip7702" && transaction.authorizationList?.length) return false;
   if (typeof receipt.from !== "string" || !isAddress(receipt.from, { strict: false })
     || !sameRpcValue(receipt.from, transaction.from)
     || (receipt.to !== null && (typeof receipt.to !== "string" || !isAddress(receipt.to, { strict: false })))
@@ -262,16 +304,19 @@ function coherentEvidence(receipt: TransferReceipt, transaction: ReceiptTransact
     || (receipt.transactionIndex === 0 && receipt.cumulativeGasUsed !== receipt.gasUsed)
     || !isMinedBlock(receipt.effectiveGasPrice)
     || (transaction.gasPrice !== undefined && receipt.effectiveGasPrice !== transaction.gasPrice)
-    || (transaction.maxFeePerGas !== undefined && receipt.effectiveGasPrice > transaction.maxFeePerGas)
+    || (transaction.type !== "legacy" && transaction.type !== "eip2930"
+      && transaction.maxFeePerGas !== undefined && receipt.effectiveGasPrice > transaction.maxFeePerGas)
     || typeof receipt.logsBloom !== "string" || !/^0x[0-9a-f]{512}$/i.test(receipt.logsBloom)) return false;
-  if (receipt.contractAddress !== null && (typeof receipt.contractAddress !== "string"
+  if (receipt.contractAddress != null && (typeof receipt.contractAddress !== "string"
     || !isAddress(receipt.contractAddress, { strict: false }) || transaction.to !== null || receipt.status === "reverted")) return false;
-  if (receipt.root !== undefined && !isHash(receipt.root)) return false;
-  for (const field of ["blobGasUsed", "blobGasPrice", "blockTimestamp"] as const) {
+  if (receipt.root != null && !isHash(receipt.root)) return false;
+  for (const field of ["blobGasUsed", "blobGasPrice"] as const) {
     if (receipt[field] !== undefined && !isMinedBlock(receipt[field])) return false;
+    if (transaction.type !== "eip4844" && (receipt[field] ?? 0n) !== 0n) return false;
   }
-  if (transaction.blockTimestamp !== undefined && receipt.blockTimestamp !== undefined
-    && transaction.blockTimestamp !== receipt.blockTimestamp) return false;
+  if (transaction.type === "eip4844" && (receipt.blobGasUsed === undefined || receipt.blobGasPrice === undefined
+    || receipt.blobGasUsed !== BigInt(transaction.blobVersionedHashes!.length) * 131_072n
+    || receipt.blobGasPrice > transaction.maxFeePerBlobGas!)) return false;
   if (receipt.status === "reverted" && receipt.logs.length !== 0) return false;
 
   return receipt.logs.every((log, index, logs) => log !== null && typeof log === "object"
@@ -279,10 +324,8 @@ function coherentEvidence(receipt: TransferReceipt, transaction: ReceiptTransact
     && log.blockNumber === receipt.blockNumber
     && isHash(log.transactionHash) && log.transactionHash.toLowerCase() === hash.toLowerCase()
     && log.transactionIndex === transaction.transactionIndex
-    && (log.blockTimestamp === undefined || (isMinedBlock(log.blockTimestamp)
-      && (receipt.blockTimestamp === undefined || log.blockTimestamp === receipt.blockTimestamp)
-      && (transaction.blockTimestamp === undefined || log.blockTimestamp === transaction.blockTimestamp)))
-    && log.removed === false
+    // Receipt inclusion implies an unremoved log; subscriptions may supply false.
+    && (log.removed === undefined || log.removed === false)
     && Number.isSafeInteger(log.logIndex) && log.logIndex >= 0
     && (index === 0 || log.logIndex === logs[index - 1].logIndex + 1)
     && typeof log.address === "string" && isAddress(log.address, { strict: false })
@@ -377,6 +420,13 @@ function userOperationSegment(
         });
         if (!sameRpcValue(hash, event.userOpHash) || !isAddressEqual(operation.sender, event.sender)
           || operation.nonce !== event.nonce || !isAddressEqual(paymaster, event.paymaster)) return null;
+        // Without a paymaster, a reverted execution cannot retain external logs.
+        // Validate every operation, not only the one whose outcome is requested.
+        if (!event.success && paymasterData === "0x") {
+          for (let execution = segmentStart; execution < index; execution += 1) {
+            if (!isAddressEqual(logs[execution].address, binding.entryPoint)) return null;
+          }
+        }
         if (sameRpcValue(hash, binding.hash) && isAddressEqual(operation.sender, binding.sender)) {
           if (match) return null;
           match = { start: segmentStart, end: index, success: event.success };
@@ -395,7 +445,9 @@ interface FinalityEvidence {
   transaction: ReceiptTransaction;
   receipt: TransferReceipt;
   safe: ReceiptBlock;
+  safeCanonical: ReceiptBlock;
   canonical: ReceiptBlock;
+  timestamp: bigint | undefined;
 }
 
 async function readEvidence(client: ReceiptReader, expected: ExpectedTransfer): Promise<FinalityEvidence | null> {
@@ -404,32 +456,60 @@ async function readEvidence(client: ReceiptReader, expected: ExpectedTransfer): 
     client.getTransactionReceipt({ hash: expected.txHash }),
     client.getBlock({ blockTag: "safe" }),
   ]);
-  if (!coherentEvidence(receipt, transaction, expected)) return null;
+  if (!coherentEvidence(receipt, transaction, expected)
+    || !safe || !isMinedBlock(safe.number) || !isHash(safe.hash)
+    || receipt.blockNumber > safe.number) return null;
   const canonical = await client.getBlock({ blockNumber: receipt.blockNumber });
-  if (!safe || !canonical || !isMinedBlock(safe.number) || !isHash(safe.hash)
-    || canonical.number !== receipt.blockNumber || !sameRpcValue(canonical.hash, receipt.blockHash)
-    || receipt.blockNumber > safe.number
-    || (receipt.blockNumber === safe.number && !sameRpcValue(receipt.blockHash, safe.hash))) return null;
-  return { transaction, receipt, safe, canonical };
+  const safeCanonical = receipt.blockNumber === safe.number
+    ? canonical : await client.getBlock({ blockNumber: safe.number });
+  if (!canonical || canonical.number !== receipt.blockNumber || !sameRpcValue(canonical.hash, receipt.blockHash)
+    || !safeCanonical || safeCanonical.number !== safe.number || !sameRpcValue(safeCanonical.hash, safe.hash)) return null;
+  let timestamp = mergeTimestamp(optionalTimestamp(canonical.timestamp), transaction.blockTimestamp);
+  timestamp = mergeTimestamp(timestamp, receipt.blockTimestamp);
+  for (const log of receipt.logs) timestamp = mergeTimestamp(timestamp, log.blockTimestamp);
+  if (timestamp === null || mergeTimestamp(optionalTimestamp(safeCanonical.timestamp), safe.timestamp) === null) return null;
+  return { transaction, receipt, safe, safeCanonical, canonical, timestamp };
 }
 
 function sameEvidence(left: FinalityEvidence, right: FinalityEvidence): boolean {
-  if (left.safe.number !== right.safe.number || !sameRpcValue(left.safe.hash, right.safe.hash)
-    || left.canonical.number !== right.canonical.number || !sameRpcValue(left.canonical.hash, right.canonical.hash)
+  if (left.canonical.number !== right.canonical.number || !sameRpcValue(left.canonical.hash, right.canonical.hash)
+    || left.timestamp !== right.timestamp
     || !sameSignatureScalar(left.transaction.r, right.transaction.r)
     || !sameSignatureScalar(left.transaction.s, right.transaction.s)
     || !sameAuthorizations(left.transaction.authorizationList, right.transaction.authorizationList)
+    || (left.transaction.type === "legacy" ? left.transaction.v !== right.transaction.v
+      : left.transaction.yParity !== right.transaction.yParity)
     || !transactionFields.every((field) => sameRpcValue(left.transaction[field], right.transaction[field]))
+    || !feeFields.every((field) => (left.transaction[field] ?? 0n) === (right.transaction[field] ?? 0n))
+    || !sameRpcValue(left.transaction.accessList ?? EMPTY_LIST, right.transaction.accessList ?? EMPTY_LIST)
+    || !sameRpcValue(left.transaction.blobVersionedHashes ?? EMPTY_LIST, right.transaction.blobVersionedHashes ?? EMPTY_LIST)
     || !receiptFields.every((field) => sameRpcValue(left.receipt[field], right.receipt[field]))
+    || !sameRpcValue(left.receipt.contractAddress ?? null, right.receipt.contractAddress ?? null)
+    || !sameRpcValue(left.receipt.root ?? null, right.receipt.root ?? null)
+    || (left.receipt.blobGasUsed ?? 0n) !== (right.receipt.blobGasUsed ?? 0n)
+    || (left.receipt.blobGasPrice ?? 0n) !== (right.receipt.blobGasPrice ?? 0n)
     || left.receipt.logs.length !== right.receipt.logs.length) return false;
   return left.receipt.logs.every((log, index) =>
     logFields.every((field) => sameRpcValue(log[field], right.receipt.logs[index][field])));
 }
 
+async function commonSafeCheckpoint(
+  readers: readonly [ReceiptReader, ReceiptReader], left: FinalityEvidence, right: FinalityEvidence,
+): Promise<boolean> {
+  const number = left.safe.number! < right.safe.number! ? left.safe.number! : right.safe.number!;
+  const atCheckpoint = (reader: ReceiptReader, evidence: FinalityEvidence) =>
+    number === evidence.receipt.blockNumber ? evidence.canonical
+      : number === evidence.safe.number ? evidence.safeCanonical : reader.getBlock({ blockNumber: number });
+  const [a, b] = await Promise.all([atCheckpoint(readers[0], left), atCheckpoint(readers[1], right)]);
+  return !!a && !!b && a.number === number && b.number === number
+    && isHash(a.hash) && isHash(b.hash) && sameRpcValue(a.hash, b.hash)
+    && mergeTimestamp(optionalTimestamp(a.timestamp), b.timestamp) !== null;
+}
+
 /**
  * Two separately configured RPC sources must agree on the complete transaction,
- * receipt, ordered logs, canonical inclusion and safe head. No success or
- * attributable failure is terminal before safe. Unavailable or conflicting
+ * receipt, ordered logs and canonical inclusion below a common safe checkpoint.
+ * Attributable failure is not terminal before safe. Unavailable or conflicting
  * evidence remains pending and must retain the reservation.
  */
 export async function verifyTransfer(
@@ -444,7 +524,8 @@ export async function verifyTransfer(
     const [left, right] = await Promise.all([
       readEvidence(readers[0], expected), readEvidence(readers[1], expected),
     ]);
-    if (!left || !right || !sameEvidence(left, right)) return { status: "pending" };
+    if (!left || !right || !sameEvidence(left, right)
+      || !await commonSafeCheckpoint(readers, left, right)) return { status: "pending" };
     evidence = left;
   } catch {
     // An RPC error, missing receipt or malformed response cannot release funds.

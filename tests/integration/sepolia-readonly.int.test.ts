@@ -1,6 +1,6 @@
 // Integração Sepolia SOMENTE LEITURA: consulta dois RPCs e o bundler, sem enviar transações.
 // Pulada quando as variáveis de READ_ENV estão ausentes. Exige fontes independentes
-// sincronizadas e uma transferência histórica coberta pelo safe head acordado.
+// e uma transferência histórica canônica abaixo do menor safe head, sem exigir tips idênticos.
 import { beforeAll, describe, expect, test } from "vitest";
 import { erc20Abi, getAddress, isAddressEqual, type PublicClient } from "viem";
 import { toCoinbaseSmartAccount } from "viem/account-abstraction";
@@ -98,9 +98,33 @@ describe.skipIf(missing.length > 0)("Sepolia (somente leitura)", () => {
         client.getBlock({ blockTag: "safe" }),
         confirmationClient.getBlock({ blockTag: "safe" }),
       ]);
-      expect(primarySafe.number).toBe(confirmationSafe.number);
-      expect(primarySafe.hash).toBe(confirmationSafe.hash);
-      historical = await findTreasuryTransfer(client, token, treasury, { throughBlock: primarySafe.number });
+      const commonSafeNumber = primarySafe.number < confirmationSafe.number ? primarySafe.number : confirmationSafe.number;
+      const [primaryTip, confirmationTip, primaryCheckpoint, confirmationCheckpoint] = await Promise.all([
+        client.getBlock({ blockNumber: primarySafe.number }),
+        confirmationClient.getBlock({ blockNumber: confirmationSafe.number }),
+        client.getBlock({ blockNumber: commonSafeNumber }),
+        confirmationClient.getBlock({ blockNumber: commonSafeNumber }),
+      ]);
+      expect(primaryTip.number).toBe(primarySafe.number);
+      expect(primaryTip.hash).toBe(primarySafe.hash);
+      expect(confirmationTip.number).toBe(confirmationSafe.number);
+      expect(confirmationTip.hash).toBe(confirmationSafe.hash);
+      expect(primaryCheckpoint.number).toBe(commonSafeNumber);
+      expect(confirmationCheckpoint.number).toBe(commonSafeNumber);
+      expect(primaryCheckpoint.hash).toMatch(/^0x[0-9a-f]{64}$/i);
+      expect(confirmationCheckpoint.hash).toBe(primaryCheckpoint.hash);
+      historical = await findTreasuryTransfer(client, token, treasury, { throughBlock: commonSafeNumber });
+      if (historical) {
+        expect(historical.blockNumber <= commonSafeNumber).toBe(true);
+        const canonicalBlocks = await Promise.all([
+          client.getBlock({ blockNumber: historical.blockNumber }),
+          confirmationClient.getBlock({ blockNumber: historical.blockNumber }),
+        ]);
+        for (const block of canonicalBlocks) {
+          expect(block.number).toBe(historical.blockNumber);
+          expect(block.hash).toBe(historical.blockHash);
+        }
+      }
     });
 
     const expectedFor = (h: HistoricalTransfer, patch: Partial<ExpectedTransfer> = {}): ExpectedTransfer => ({

@@ -4,10 +4,10 @@ export type SimulationOutcome = "confirmed" | "failed" | "timeout";
 /** Modo do provider de wallet configurado no servidor (`WALLET_PROVIDER`). */
 export type ProviderMode = "simulated" | "privy";
 /**
- * - `processing`: modo simulado, reserva feita e aguardando a janela de simulação.
+ * - `processing`: reserva feita; simulação em curso ou preparação/conciliação no modo privy.
  * - `awaiting_user_signature`: modo privy, `wallet_to_mb` reservado aguardando a UserOperation assinada no browser.
- * - `submitted`: envio registrado e aguardando verificação independente.
- * - `unknown`: transmissão pendente ou observação inconclusiva. A reserva é mantida.
+ * - `submitted`: referência registrada e aguardando verificação independente; não comprova propagação.
+ * - `unknown`: trabalho em fila ou observação inconclusiva. A reserva é mantida.
  * - `confirmed` / `failed`: estados finais.
  */
 export type TransactionStatus =
@@ -51,13 +51,15 @@ export interface Transaction {
   amount: string;
   amountMicros: string;
   status: TransactionStatus;
+  /** Proveniência de broadcast registrada pelo servidor; ausente/nula em histórico sem evidência. */
+  broadcastState?: "queued" | "attempted" | "acknowledged" | "observed" | null;
   simulationOutcome: SimulationOutcome;
   simulationId: string;
   /** Igual a `txHash`; mantido por compatibilidade. */
   hash: string | null;
   /**
    * Hash da transação Sepolia (somente modo privy): da tesouraria em `mb_to_wallet`;
-   * em `wallet_to_mb`, do bundle confirmado por receipt RPC independente.
+   * em `wallet_to_mb`, do bundle verificado nos dois RPCs até o checkpoint safe comum.
    */
   txHash: string | null;
   /** https://sepolia.etherscan.io/tx/<txHash>, quando há hash de transação. */
@@ -74,6 +76,7 @@ export interface Transaction {
   failureReason: string | null;
   createdAt: string;
   settlesAt: string;
+  /** Registro para observação; este instante não comprova transmissão ou mineração. */
   submittedAt: string | null;
   settledAt: string | null;
   idempotencyKey: string;

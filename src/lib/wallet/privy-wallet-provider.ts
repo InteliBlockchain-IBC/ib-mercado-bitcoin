@@ -40,6 +40,7 @@ export interface PrivyProviderDeps {
   /** Bundler (Pimlico): `eth_getUserOperationReceipt`. */
   userOperations: UserOperationReader;
   initialize?: () => Promise<void>;
+  preflightBroadcast?: (operation: PersistedOperation, signedPayload: string) => Promise<void>;
   broadcast?: (operation: PersistedOperation, signedPayload: string) => Promise<void>;
   /** Injetável em testes; padrão: `verifyTransfer` do módulo chain. */
   verify?: VerifyTransfer;
@@ -84,6 +85,13 @@ export class PrivyWalletProvider implements WalletProvider {
 
   async initialize(): Promise<void> {
     await this.deps().initialize?.();
+  }
+
+  async preflightBroadcast(operation: PersistedOperation, signedPayload: string): Promise<void> {
+    if (!operation.token) throw new BridgeError("INVALID_OPERATION", "Operação sem contrato autenticado. A reserva exige conciliação manual.", 409);
+    const deps = this.deps();
+    if (!deps.broadcast) throw new Error("Transmissão Sepolia indisponível.");
+    await deps.preflightBroadcast?.(operation, signedPayload);
   }
 
   async broadcast(operation: PersistedOperation, signedPayload: string): Promise<void> {
@@ -170,8 +178,10 @@ export class PrivyWalletProvider implements WalletProvider {
       return { status: "pending", candidateTxHash: txHash };
     };
     let candidate = operation.candidateTxHash;
-    if (candidate) {
-      const local = await inspect(candidate);
+    const retained = new Set([candidate, ...(operation.candidateTxHistory ?? [])]);
+    for (const hash of retained) {
+      if (!hash) continue;
+      const local = await inspect(hash);
       if (local.status !== "pending") return local;
     }
     let receipt;

@@ -25,6 +25,8 @@ export interface PersistedOperation {
   txHash: string | null;
   /** Localizador privado de bundle, ainda sem prova independente de liquidação. */
   candidateTxHash: string | null;
+  /** Localizadores anteriores ainda inconclusivos; privados, nunca projetados na API. */
+  candidateTxHistory?: readonly string[];
   /** Hash da UserOperation ERC-4337 informada pelo browser (wallet_to_mb). */
   userOpHash: string | null;
   createdAt: number;
@@ -64,6 +66,8 @@ export interface WalletProvider {
   route(direction: Direction, walletAddress: string, amountCents: bigint): TransferRoute;
   submit(operation: PersistedOperation, now: number): Promise<SubmitResult> | SubmitResult;
   initialize?(): Promise<void>;
+  /** Somente leitura; indisponibilidade não consome uma tentativa de transmissão. */
+  preflightBroadcast?(operation: PersistedOperation, signedPayload: string): Promise<void>;
   broadcast?(operation: PersistedOperation, signedPayload: string): Promise<void>;
   observe(operation: PersistedOperation, now: number): Promise<ObservationResult> | ObservationResult;
   signatureRequest(operation: PersistedOperation): SignatureRequest | null;

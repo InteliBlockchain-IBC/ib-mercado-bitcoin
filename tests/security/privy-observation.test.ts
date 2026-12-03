@@ -289,7 +289,7 @@ test("AUD-001: evento ausente/ambíguo, fora do segmento ou revertido não confi
   );
   const revertedEvent = await makeDefaultProvider(
     userOpReceipt({
-      logs: [beforeExecutionLog(), transferLog(12_500_000n), userOperationEventLog(USER_OP, USER, false)],
+      logs: [beforeExecutionLog(), userOperationEventLog(USER_OP, USER, false)],
     }),
   ).observe(aaOperation());
   const duplicateEvent = await observeWithoutThrowing(makeDefaultProvider(
@@ -322,6 +322,12 @@ test("AUD-001: evento ausente/ambíguo, fora do segmento ou revertido não confi
   });
   assert.notEqual(duplicateEvent?.status, "confirmed", "eventos alvo duplicados são evidência ambígua");
   assert.notEqual(duplicateTransfer?.status, "confirmed", "dois Transfers exatos no mesmo segmento são evidência ambígua");
+});
+
+test("contradictory no-paymaster failure with retained Transfer is unsupported, not a refund", async () => {
+  const logs = [beforeExecutionLog(), transferLog(12_500_000n), userOperationEventLog(USER_OP, USER, false)];
+  const result = await makeDefaultProvider(userOpReceipt({ logs })).observe(aaOperation());
+  assert.equal(result.status, "pending");
 });
 
 test("AUD-001: evento alvo com Transfer no segmento imediatamente anterior confirma em bundle compartilhado", async () => {
@@ -384,12 +390,13 @@ test("old-token direct receipt is observable after config changes; new-token rec
 });
 
 test.each([
-  ["current durable signed row", false, false, true],
-  ["legacy hash-only row", true, true, false],
-  ["legacy row upgraded by a signed submission", true, false, true],
+  ["current durable signed row", false, false, true, false],
+  ["legacy hash-only row", true, true, false, false],
+  ["legacy row upgraded by a signed submission", true, false, true, false],
+  ["contradictory no-paymaster failure retains reservation", false, false, false, true],
 ] as const)(
   "AUD-001: attributed failure refunds only durable signed provenance (%s)",
-  async (_label, markLegacy, hashOnly, shouldRefund) => {
+  async (_label, markLegacy, hashOnly, shouldRefund, contradictory) => {
     const observedOperation = { ...SIGNED_OPERATION, callData: hashOnly ? "0x1234" as Hex : operationCallData(5_000_000n) };
     const observedHash = getUserOperationHash({
       chainId: 11155111, entryPointAddress: ENTRY_POINT_V06, entryPointVersion: "0.6", userOperation: observedOperation,
@@ -485,7 +492,7 @@ test.each([
     };
     assert.equal(persisted.signed_payload, null, "a proveniência durável continua válida após esgotar os envios sem receipt");
     bundlerReceipt = userOpReceipt();
-    rpcLogs = [beforeExecutionLog(), userOperationEventLog(observedHash, USER, false)];
+    rpcLogs = [beforeExecutionLog(), ...(contradictory ? [transferLog(5_000_000n)] : []), userOperationEventLog(observedHash, USER, false)];
     safeBlock = 4n;
 
     let state = await ledger.advance(accountId, NOW + 1_000_021);

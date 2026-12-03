@@ -141,6 +141,7 @@ export function createSepoliaClients(cfg: SepoliaConfig): {
   treasury: TreasurySender;
   userOperations: UserOperationReader;
   initialize(): Promise<void>;
+  preflightBroadcast(operation: PersistedOperation, signedPayload: string): Promise<void>;
   broadcast(operation: PersistedOperation, signedPayload: string): Promise<void>;
 } {
   const transport = http(cfg.rpcUrl, { retryCount: 0 });
@@ -205,11 +206,19 @@ export function createSepoliaClients(cfg: SepoliaConfig): {
     treasury,
     userOperations,
     initialize,
-    async broadcast(operation, signedPayload) {
+    async preflightBroadcast(operation, signedPayload) {
       if (!validAddress(operation.token ?? undefined)) {
         throw new BridgeError("INDETERMINATE_TOKEN", "Token da operação indeterminado; requer reconciliação manual.", 409);
       }
-      await validateSepolia(publicClient, operation.token as Hex);
+      if (operation.direction === "mb_to_wallet") {
+        await validateSepolia(publicClient, operation.token as Hex);
+      } else {
+        // Admission already authenticated the reserved asset and network. AA
+        // dispatch must not consume attempts on redundant primary-RPC reads.
+        JSON.parse(signedPayload);
+      }
+    },
+    async broadcast(operation, signedPayload) {
       if (operation.direction === "mb_to_wallet") {
         const hash = await publicClient.sendRawTransaction({ serializedTransaction: signedPayload as Hex });
         if (hash.toLowerCase() !== operation.txHash?.toLowerCase()) throw new Error("O RPC retornou um hash diferente da transação assinada.");

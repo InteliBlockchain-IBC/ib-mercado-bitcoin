@@ -149,7 +149,10 @@ function fakeReader(opts: ReaderOptions = {}): ReceiptReader {
     },
     async getBlock(args) {
       if (opts.blockError) throw opts.blockError;
-      return ("blockTag" in args ? opts.safe : opts.canonical) ?? { number: 42n, hash: BLOCK_HASH };
+      if ("blockTag" in args) return opts.safe ?? { number: 42n, hash: BLOCK_HASH };
+      if (args.blockNumber === 42n) return opts.canonical ?? { number: 42n, hash: BLOCK_HASH };
+      if (args.blockNumber === opts.safe?.number) return opts.safe;
+      return { number: args.blockNumber, hash: OTHER_HASH };
     },
   };
 }
@@ -163,8 +166,13 @@ function rawSignatureReader(opts: {
   omitV?: boolean;
   legacy?: boolean;
   v?: string;
+  rpcTransaction?: Record<string, unknown>;
+  rpcReceipt?: Record<string, unknown>;
+  rpcLog?: Record<string, unknown>;
+  rpcBlock?: Record<string, unknown>;
+  safe?: Block;
+  canonicalBlocks?: Record<string, Partial<Block> | null>;
 } = {}): ReceiptReader {
-  const knownType = opts.legacy ? "legacy" : opts.authorization ? "eip7702" : "eip1559";
   const type = opts.legacy ? "0x0" : opts.authorization ? "0x4" : "0x2";
   const logs: Log[] = opts.status === "reverted" ? [] : [
     transferLog(),
@@ -172,7 +180,7 @@ function rawSignatureReader(opts: {
   ];
   const client = createPublicClient({
     transport: custom({
-      async request({ method }) {
+      async request({ method, params }) {
         if (method === "eth_chainId") return "0xaa36a7";
         if (method === "eth_getTransactionByHash") return {
           hash: HASH, blockHash: BLOCK_HASH, blockNumber: "0x2a", transactionIndex: "0x0",
@@ -186,6 +194,7 @@ function rawSignatureReader(opts: {
             address: STRANGER, chainId: "0xaa36a7", nonce: "0x7", yParity: "0x0",
             r: opts.authorization.r, s: opts.authorization.s,
           }] } : {}),
+          ...opts.rpcTransaction,
         };
         if (method === "eth_getTransactionReceipt") return {
           transactionHash: HASH, blockHash: BLOCK_HASH, blockNumber: "0x2a", transactionIndex: "0x0",
@@ -195,16 +204,30 @@ function rawSignatureReader(opts: {
           logs: logs.map((log, index) => ({
             ...log, blockHash: BLOCK_HASH, blockNumber: "0x2a", transactionHash: HASH,
             transactionIndex: "0x0", logIndex: `0x${index.toString(16)}`, removed: false,
+            ...opts.rpcLog,
           })),
+          ...opts.rpcReceipt,
         };
-        if (method === "eth_getBlockByNumber") return {
-          number: "0x2a", hash: BLOCK_HASH, parentHash: OTHER_HASH, timestamp: "0x6553f100",
-          baseFeePerGas: "0x1", difficulty: "0x0", extraData: "0x", gasLimit: "0x1c9c380",
-          gasUsed: "0xc350", logsBloom: logsBloom(logs), miner: STRANGER,
-          mixHash: OTHER_HASH, nonce: "0x0000000000000000", receiptsRoot: HASH,
-          sha3Uncles: OTHER_HASH, size: "0x1", stateRoot: HASH,
-          transactions: [HASH], transactionsRoot: HASH, uncles: [],
-        };
+        if (method === "eth_getBlockByNumber") {
+          const tag = (params as readonly string[])[0];
+          const number = tag === "safe" ? opts.safe?.number ?? 42n : BigInt(tag);
+          const canonical = opts.canonicalBlocks?.[String(number)];
+          if (canonical === null) return null;
+          const hash = canonical && Object.hasOwn(canonical, "hash") ? canonical.hash
+            : number === 42n ? BLOCK_HASH : number === 50n ? OTHER_HASH : HASH;
+          const height = canonical && Object.hasOwn(canonical, "number") ? canonical.number : number;
+          return {
+            number: height === null ? null : `0x${height!.toString(16)}`,
+            hash: tag === "safe" ? opts.safe?.hash ?? hash : hash,
+            parentHash: OTHER_HASH, timestamp: "0x6553f100",
+            baseFeePerGas: "0x1", difficulty: "0x0", extraData: "0x", gasLimit: "0x1c9c380",
+            gasUsed: "0xc350", logsBloom: logsBloom(logs), miner: STRANGER,
+            mixHash: OTHER_HASH, nonce: "0x0000000000000000", receiptsRoot: HASH,
+            sha3Uncles: OTHER_HASH, size: "0x1", stateRoot: HASH,
+            transactions: [HASH], transactionsRoot: HASH, uncles: [],
+            ...opts.rpcBlock,
+          };
+        }
         throw new Error("Unexpected synthetic RPC method");
       },
     }, { retryCount: 0 }),
@@ -212,11 +235,7 @@ function rawSignatureReader(opts: {
   return {
     getChainId: () => client.getChainId(),
     getTransaction: (args) => client.getTransaction(args),
-    async getTransactionReceipt(args) {
-      const receipt = await client.getTransactionReceipt(args);
-      if (receipt.type !== knownType || receipt.contractAddress !== null) throw new Error("Unexpected synthetic receipt envelope");
-      return { ...receipt, type: knownType, contractAddress: null };
-    },
+    getTransactionReceipt: async (args) => await client.getTransactionReceipt(args) as TransferReceipt,
     getBlock: (args) => client.getBlock(args),
   };
 }
@@ -298,9 +317,7 @@ describe("verifyTransfer: independent sources and safe finality", () => {
 
   it.each([
     ["type hex", { typeHex: "0x1" }],
-    ["missing type hex", { typeHex: undefined }],
-    ["null type hex", { typeHex: null }],
-    ["block timestamp", { blockTimestamp: 1_700_000_000n }],
+    ["conflicting block timestamp", { blockTimestamp: 1_700_000_001n }],
   ] satisfies [string, Partial<ReceiptTransaction>][])("compares standard transaction metadata before success or direct revert: %s", async (_name, transaction) => {
     for (const status of ["success", "reverted"] as const) {
       const receipt = { status, logs: status === "success" ? [transferLog()] : [] };
@@ -367,7 +384,7 @@ describe("verifyTransfer: independent sources and safe finality", () => {
     ["blob gas used", { blobGasUsed: 131_072n }],
     ["blob gas price", { blobGasPrice: 1n }],
     ["state root", { root: HASH }],
-    ["block timestamp", { blockTimestamp: 1_700_000_000n }],
+    ["uncorroborated block timestamp", { blockTimestamp: 1_700_000_001n }],
   ] satisfies [string, Partial<TransferReceipt>][])("requires full standard receipt consensus for success and direct revert: %s", async (_name, changed) => {
     for (const status of ["success", "reverted"] as const) {
       const receipt = { status, logs: status === "success" ? [transferLog()] : [] };
@@ -378,11 +395,9 @@ describe("verifyTransfer: independent sources and safe finality", () => {
   });
 
   it.each([
-    ["blob gas used", { blobGasUsed: 131_072n }, { blobGasUsed: 262_144n }],
-    ["blob gas price", { blobGasPrice: 1n }, { blobGasPrice: 2n }],
     ["state root", { root: HASH }, { root: OTHER_HASH }],
     ["block timestamp", { blockTimestamp: 1_700_000_000n }, { blockTimestamp: 1_700_000_001n }],
-  ] satisfies [string, Partial<TransferReceipt>, Partial<TransferReceipt>][])("compares present optional %s and rejects one-sided absence", async (_name, original, changed) => {
+  ] satisfies [string, Partial<TransferReceipt>, Partial<TransferReceipt>][])("compares present optional %s and rejects uncorroborated absence", async (_name, original, changed) => {
     for (const status of ["success", "reverted"] as const) {
       const receipt = { status, logs: status === "success" ? [transferLog()] : [] };
       await expect(verifyTransfer(readers({ receipt: { ...receipt, ...original } }), expected))
@@ -406,15 +421,16 @@ describe("verifyTransfer: independent sources and safe finality", () => {
     await expect(verifyTransfer([reader(), reader()], expected)).resolves.toEqual({ status: "confirmed", blockNumber: 42n });
   });
 
-  it("compares standard log timestamps, including one-sided absence", async () => {
+  it("normalizes a log timestamp corroborated by both receipts", async () => {
     const receipt = { blockTimestamp: 1_700_000_000n, logs: [{ ...transferLog(), blockTimestamp: 1_700_000_000n }] };
-    await expect(verifyTransfer(readers({ receipt }), expected)).resolves.toMatchObject({ status: "confirmed" });
-    for (const blockTimestamp of [undefined, 1_700_000_001n]) {
-      await expect(verifyTransfer([
-        fakeReader({ receipt }),
-        fakeReader({ receipt: { ...receipt, logs: [{ ...transferLog(), blockTimestamp }] } }),
-      ], expected)).resolves.toEqual({ status: "pending" });
-    }
+    await expect(verifyTransfer([
+      fakeReader({ receipt }),
+      fakeReader({ receipt: { ...receipt, logs: [transferLog()] } }),
+    ], expected)).resolves.toMatchObject({ status: "confirmed" });
+    await expect(verifyTransfer([
+      fakeReader({ receipt }),
+      fakeReader({ receipt: { ...receipt, logs: [{ ...transferLog(), blockTimestamp: 1_700_000_001n }] } }),
+    ], expected)).resolves.toEqual({ status: "pending" });
   });
 
   it("rejects log timestamps inconsistent with the containing receipt even when sources agree", async () => {
@@ -428,7 +444,7 @@ describe("verifyTransfer: independent sources and safe finality", () => {
 
   it.each([
     ["safe behind receipt", { safe: { number: 41n, hash: OTHER_HASH } }],
-    ["safe number disagreement", { safe: { number: 43n, hash: OTHER_HASH } }],
+    ["safe head inconsistent with its canonical block", { safe: { number: 42n, hash: OTHER_HASH } }],
     ["safe hash disagreement", { safe: { number: 42n, hash: OTHER_HASH } }],
     ["missing safe number", { safe: { number: null, hash: BLOCK_HASH } }],
     ["missing safe hash", { safe: { number: 42n, hash: null } }],
@@ -505,7 +521,6 @@ describe("verifyTransfer: malformed evidence never becomes terminal", () => {
   it.each([
     ["missing from", { from: undefined }],
     ["missing to", { to: undefined }],
-    ["missing contract address", { contractAddress: undefined }],
     ["missing transaction index", { transactionIndex: undefined }],
     ["missing type", { type: undefined }],
     ["missing gas used", { gasUsed: undefined }],
@@ -704,6 +719,12 @@ describe("verifyTransfer: complete canonical handleOps attribution", () => {
     await expect(verifyTransfer(bundleReaders({ receipt: { logs } }), expectedUserOperation)).resolves.toEqual({ status: "pending" });
   });
 
+  it("holds a contradictory no-paymaster failure instead of refunding a visible transfer", async () => {
+    await expect(verifyTransfer(bundleReaders({
+      receipt: { logs: [beforeExecutionLog(), transferLog(), userOperationEventLog({ success: false })] },
+    }), expectedUserOperation)).resolves.toEqual({ status: "pending" });
+  });
+
   it("attributes an AA failure only after safe and complete matching bundle evidence", async () => {
     const logs = [beforeExecutionLog(), otherEvent(), userOperationEventLog({ success: false })];
     const options = { transaction: { input: MULTI_OPS_INPUT }, receipt: { logs } };
@@ -809,7 +830,9 @@ describe("verifyTransfer: signature quantities through the real viem RPC formatt
           : { status: "failed", failureEvidence: "transaction" });
       await expect(verifyTransfer([
         first, rawSignatureReader({ status, authorization }),
-      ], expected)).resolves.toEqual({ status: "pending" });
+      ], expected)).resolves.toMatchObject(status === "success"
+        ? { status: "confirmed", blockNumber: 42n }
+        : { status: "failed", failureEvidence: "transaction" });
     }
   });
 
@@ -830,5 +853,151 @@ describe("verifyTransfer: signature quantities through the real viem RPC formatt
     await expect(verifyTransfer([
       rawSignatureReader({ status, v: "-1" }), rawSignatureReader({ status, v: "-1" }),
     ], expected)).resolves.toEqual({ status: "pending" });
+  });
+
+  it.each(["success", "reverted"] as const)("normalizes the complete optional/derived provider inventory for %s", async (status) => {
+    const rich = rawSignatureReader({
+      status,
+      rpcTransaction: { blockTimestamp: "0x6553f100" },
+      rpcReceipt: { blockTimestamp: "0x6553f100", blobGasUsed: "0x0", blobGasPrice: "0x0" },
+      rpcLog: { blockTimestamp: "0x6553f100" },
+    });
+    const sparse = rawSignatureReader({
+      status, omitV: true,
+      rpcTransaction: { gasPrice: undefined, blobVersionedHashes: [], authorizationList: [] },
+      rpcReceipt: { contractAddress: undefined },
+      rpcLog: { removed: undefined, blockTimestamp: null },
+    });
+    for (const pair of [[rich, sparse], [sparse, rich]] as const) {
+      await expect(verifyTransfer(pair, expected)).resolves.toMatchObject(status === "success"
+        ? { status: "confirmed", blockNumber: 42n }
+        : { status: "failed", failureEvidence: "transaction" });
+    }
+  });
+
+  it.each(["eip1559", "legacy"] as const)("normalizes omitted and present equivalent typeHex metadata: %s", async (type) => {
+    const transaction: Partial<ReceiptTransaction> = type === "legacy"
+      ? { type, v: 22_310_257n, yParity: undefined, maxFeePerGas: undefined, maxPriorityFeePerGas: undefined }
+      : {};
+    for (const typeHex of [undefined, null]) {
+      await expect(verifyTransfer([
+        fakeReader({ transaction: { ...transaction, typeHex: type === "legacy" ? "0x0" : "0x2" } }),
+        fakeReader({ transaction: { ...transaction, typeHex } }),
+      ], expected)).resolves.toEqual({ status: "confirmed", blockNumber: 42n });
+    }
+  });
+
+  it.each(["success", "reverted"] as const)("derives legacy metadata without equating conflicting signatures for %s", async (status) => {
+    const first = rawSignatureReader({ status, legacy: true });
+    const second = rawSignatureReader({ status, legacy: true, rpcTransaction: { chainId: undefined } });
+    await expect(verifyTransfer([first, second], expected)).resolves.toMatchObject({
+      status: status === "success" ? "confirmed" : "failed",
+    });
+    await expect(verifyTransfer([
+      first, rawSignatureReader({ status, legacy: true, rpcTransaction: { chainId: "0x1" } }),
+    ], expected)).resolves.toEqual({ status: "pending" });
+  });
+
+  it.each([
+    ["timestamp", { rpcTransaction: { blockTimestamp: "0x6553f101" } }],
+    ["receipt timestamp", { rpcReceipt: { blockTimestamp: "0x6553f101" } }],
+    ["log timestamp", { rpcLog: { blockTimestamp: "0x6553f101" } }],
+    ["typed signature parity", { v: "0x1" }],
+    ["nonempty access list", { rpcTransaction: { accessList: [{ address: TOKEN, storageKeys: [HASH] }] } }],
+    ["nonempty blob hashes", { rpcTransaction: { blobVersionedHashes: [HASH] } }],
+    ["nonzero blob receipt metadata", { rpcReceipt: { blobGasUsed: "0x20000" } }],
+    ["missing required signature", { rpcTransaction: { r: undefined } }],
+    ["missing typed chain", { rpcTransaction: { chainId: undefined } }],
+    ["missing required access list", { rpcTransaction: { accessList: undefined } }],
+  ])("keeps conflicting or incomplete formatter evidence pending: %s", async (_name, options) => {
+    await expect(verifyTransfer([rawSignatureReader(), rawSignatureReader(options)], expected))
+      .resolves.toEqual({ status: "pending" });
+  });
+
+  it.each(["success", "reverted"] as const)("settles %s below different independently canonical safe policies", async (status) => {
+    const pair = [
+      rawSignatureReader({ status, safe: { number: 50n, hash: OTHER_HASH } }),
+      rawSignatureReader({ status, safe: { number: 55n, hash: HASH } }),
+    ] as const;
+    await expect(verifyTransfer(pair, expected)).resolves.toMatchObject(status === "success"
+      ? { status: "confirmed", blockNumber: 42n }
+      : { status: "failed", failureEvidence: "transaction" });
+    const canonicalCases: Record<string, Partial<ReceiptBlock> | null>[] = [
+      { "50": { hash: BLOCK_HASH } },
+      { "55": { hash: BLOCK_HASH } },
+      { "42": { hash: OTHER_HASH } },
+      { "50": null },
+      { "50": { hash: null } },
+      { "50": { number: 51n } },
+    ];
+    for (const canonicalBlocks of canonicalCases) {
+      await expect(verifyTransfer([
+        pair[0], rawSignatureReader({ status, safe: { number: 55n, hash: HASH }, canonicalBlocks }),
+      ], expected)).resolves.toEqual({ status: "pending" });
+    }
+  });
+
+  it.each([true, false])("uses a common checkpoint for AA success=%s without stale reorg evidence", async (success) => {
+    const logs = [beforeExecutionLog(), ...(success ? [transferLog()] : []), userOperationEventLog({ success })];
+    let missing = false;
+    const source = (safe: Block): ReceiptReader => ({
+      ...fakeReader({ safe, transaction: { from: BUNDLER, to: ENTRY_POINT_V06, input: HANDLE_OPS_INPUT }, receipt: { logs } }),
+      async getTransactionReceipt(args) {
+        if (missing) throw new Error("Synthetic receipt disappeared");
+        return fakeReader({ transaction: { from: BUNDLER, to: ENTRY_POINT_V06 }, receipt: { logs } }).getTransactionReceipt(args);
+      },
+    });
+    const pair = [source({ number: 50n, hash: OTHER_HASH }), source({ number: 55n, hash: OTHER_HASH })] as const;
+    await expect(verifyTransfer(pair, expectedUserOperation)).resolves.toMatchObject(success
+      ? { status: "confirmed", blockNumber: 42n }
+      : { status: "failed", failureEvidence: "user_operation" });
+    missing = true;
+    await expect(verifyTransfer(pair, expectedUserOperation)).resolves.toEqual({ status: "pending" });
+  });
+
+  it.each(["success", "reverted"] as const)("validates canonical timestamp metadata rather than provider placement for %s", async (status) => {
+    for (const rpcBlock of [{ timestamp: undefined }, { timestamp: "0x6553f101" }]) {
+      await expect(verifyTransfer([
+        rawSignatureReader({ status }), rawSignatureReader({ status, rpcBlock }),
+      ], expected)).resolves.toEqual({ status: "pending" });
+    }
+    await expect(verifyTransfer([
+      rawSignatureReader({ status, rpcReceipt: { root: null } }), rawSignatureReader({ status }),
+    ], expected)).resolves.toMatchObject({ status: status === "success" ? "confirmed" : "failed" });
+  });
+
+  it.each(["0x1", "0x3"] as const)("retains required signed fields for supported typed format %s", async (type) => {
+    const rpcTransaction = type === "0x3"
+      ? { type, maxFeePerBlobGas: "0x2", blobVersionedHashes: [HASH] }
+      : { type };
+    const rpcReceipt = type === "0x3"
+      ? { type, blobGasUsed: "0x20000", blobGasPrice: "0x1" }
+      : { type };
+    for (const status of ["success", "reverted"] as const) {
+      const first = rawSignatureReader({ status, rpcTransaction, rpcReceipt });
+      const second = rawSignatureReader({ status, omitV: true, rpcTransaction, rpcReceipt });
+      await expect(verifyTransfer([first, second], expected)).resolves.toMatchObject({
+        status: status === "success" ? "confirmed" : "failed",
+      });
+      const incomplete = { status, rpcTransaction: { ...rpcTransaction, accessList: undefined }, rpcReceipt };
+      await expect(verifyTransfer([rawSignatureReader(incomplete), rawSignatureReader(incomplete)], expected))
+        .resolves.toEqual({ status: "pending" });
+    }
+  });
+
+  it("preserves all-operation attribution when a non-target failed operation has contradictory logs", async () => {
+    const input = encodeFunctionData({
+      abi: entryPoint06Abi, functionName: "handleOps", args: [[USER_OPERATION, OTHER_OPERATION], STRANGER],
+    });
+    await expect(verifyTransfer(bundleReaders({
+      transaction: { input },
+      receipt: { logs: [
+        beforeExecutionLog(), transferLog(), userOperationEventLog({ success: false }),
+        transferLog({ from: STRANGER }), otherEvent(),
+      ] },
+    }), {
+      ...expected, from: STRANGER,
+      userOperation: { hash: OTHER_OP_HASH, sender: STRANGER, entryPoint: ENTRY_POINT_V06 },
+    })).resolves.toEqual({ status: "pending" });
   });
 });

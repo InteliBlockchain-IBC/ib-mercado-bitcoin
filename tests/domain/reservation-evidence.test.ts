@@ -337,14 +337,23 @@ it("preserves captures and cascade foreign keys across an older transfers-table 
   const path = join(directory,"ledger.sqlite"), first = syntheticLedger(path), accountId = await account(first);
   const id = (await first.transfer(accountId,input,"upgrade-existing")).transactions[0].id;
   const before = first.reservations.read(accountId,id)!;
+  first.db.prepare("INSERT INTO transfer_candidates(transfer_id,tx_hash) VALUES (?,?)").run(id,"0x"+"ab".repeat(32));
+  first.db.prepare("INSERT INTO transfer_token_recovery(transfer_id,status,settles_at) VALUES (?,'processing',123)").run(id);
   first.db.exec("ALTER TABLE transfers DROP COLUMN signed_payload");
   first.close();
   const ledger = tracked(new Ledger(path,undefined,{reservationKeys:syntheticReservationKeys}));
   expect(ledger.reservations.read(accountId,id)).toEqual(before);
   expect(ledger.db.prepare("PRAGMA foreign_key_list(reservation_evidence)").all()[0].table).toBe("transfers");
+  expect(ledger.db.prepare("SELECT tx_hash FROM transfer_candidates WHERE transfer_id=?").get(id)!.tx_hash).toBe("0x"+"ab".repeat(32));
+  expect(ledger.db.prepare("SELECT status FROM transfer_token_recovery WHERE transfer_id=?").get(id)!.status).toBe("processing");
+  for (const table of ["transfer_candidates","transfer_token_recovery"]) {
+    expect(ledger.db.prepare(`PRAGMA foreign_key_list(${table})`).all()[0].table).toBe("transfers");
+  }
   await ledger.transfer(accountId,input,"upgrade-new-key");
   ledger.reset(accountId);
   expect(ledger.db.prepare("SELECT * FROM reservation_evidence").all()).toEqual([]);
+  expect(ledger.db.prepare("SELECT * FROM transfer_candidates").all()).toEqual([]);
+  expect(ledger.db.prepare("SELECT * FROM transfer_token_recovery").all()).toEqual([]);
 });
 
 it("matches Privy persisted units and keeps the signed historical token after provider configuration changes", async () => {
