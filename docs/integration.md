@@ -86,26 +86,28 @@ Trate códigos HTTP de erro antes de interpretar uma resposta como `BridgeState`
 
 Ativado com `WALLET_PROVIDER=privy`. Exige no servidor `PRIVY_APP_ID`, `PRIVY_APP_SECRET`, `PIMLICO_API_KEY`, `ALCHEMY_RPC_URL`, `CONFIRMATION_RPC_URL`, `MOCK_USDC_ADDRESS`, `TREASURY_ADDRESS` e `TREASURY_PRIVATE_KEY`. Sem configuração, operações on-chain respondem `503 MISSING_CONFIG`, citando somente nomes das variáveis. O modo simulado não exige esses serviços.
 
+Antes de prosseguir: `npm run preflight:poc` usa offline o validador do runtime (segundo RPC explícito, HTTPS, origens normalizadas distintas e chave/endereço da tesouraria). Depois `npm run diagnose:sepolia` consulta somente leitura Sepolia, suporte `safe`, cabeça canônica por número e checkpoint comum nos dois RPCs, além de token, saldos e EntryPoint do bundler. Nenhum imprime endpoints/chaves, envia transações ou certifica liquidação futura; Privy não é autenticado pelo diagnóstico.
+
 **Account abstraction (ERC-4337):** a EOA embedded Privy é somente dona/assinante. O endereço operacional é a **Coinbase Smart Account** (`toCoinbaseSmartAccount` do viem 2.58.8, `version: "1"`, **EntryPoint v0.6** `0x5FF137D4b0FDCD49DcA30c7CF57E578a026d2789`), derivada no servidor. Sem paymaster: a smart account paga gas com ETH Sepolia.
 
 Parâmetros opcionais (milissegundos):
 
 | Variável | Padrão | Efeito |
 | --- | --- | --- |
-| `POC_OBSERVATION_TIMEOUT_MS` | `900000` (15 min) | Após o envio, `submitted`/`unknown` sem confirmação passa a ou permanece `unknown`, com a reserva mantida e a observação continuada; não há estorno por timeout. |
-| `POC_SIGNATURE_TIMEOUT_MS` | `600000` (10 min) | Só uma operação durável comprovadamente pré-envio, ainda aguardando assinatura não recebida no prazo, vira `failed` com estorno. Ausência de `userOpHash` não prova ausência de envio: legado ambíguo mantém reserva para reconciliação manual. |
+| `POC_OBSERVATION_TIMEOUT_MS` | `900000` (15 min) | Três usos: prazo desde a criação para preparação durável interrompida comprovadamente pré-envio, sem bytes/hash, em `processing` (`failed`/estorno); prazo de observação desde `submittedAt` (ou criação histórica) para `unknown`/reserva mantida; intervalo de nova observação AA após esgotar o orçamento vitalício. Não expira trabalho já assinado em fila nem autoriza estorno pós-envio. |
+| `POC_SIGNATURE_TIMEOUT_MS` | `600000` (10 min) | Expira somente espera durável por assinatura ainda não recebida, comprovadamente pré-envio (`failed`/estorno). Fila assinada não é espera de assinatura. Ausência de hash não prova ausência de envio: legado ambíguo permanece reservado/manual. |
 | `POC_RECONCILE_INTERVAL_MS` | `5000` | Intervalo do worker de reconciliação em segundo plano. |
 
 ### Estados
 
 | Status | Significado | Reserva |
 | --- | --- | --- |
-| `processing` | Modo simulado (ou envio da tesouraria ainda em curso no servidor). | Mantida |
-| `awaiting_user_signature` | Aguarda o browser registrar a UserOperation assinada antes de qualquer envio. Expõe `signatureRequest`. | Mantida |
-| `submitted` | Evidência de envio persistida; ACK ou hash não é confirmação financeira. | Mantida |
-| `unknown` | Pós-envio inconclusivo, fontes divergentes/indisponíveis ou legado ambíguo; requer observação ou reconciliação manual. | Mantida |
-| `confirmed` | Dois RPCs concordam na evidência completa, bloco canônico `safe`, vínculo ERC-4337 e `Transfer` quando aplicáveis. | Consumida, destino creditado |
-| `failed` | Preparação falha comprovadamente pré-envio, assinatura não recebida no prazo em operação durável comprovadamente pré-envio ou falha on-chain atribuída finalizada nos dois RPCs. Legado ambíguo mantém reserva, mesmo sem hash. `failureReason` registra o motivo. | Devolvida à origem |
+| `processing` | Processamento simulado ou preparação da tesouraria, **não transmissão**. | Mantida |
+| `awaiting_user_signature` | Reserva durável aguarda assinatura do browser ainda não recebida; expõe `signatureRequest`. | Mantida |
+| `submitted` | Pode ser apenas payload/hash persistidos e enfileirados. Não prova tentativa, ACK, propagação ou confirmação. Consulte `broadcastState`. | Mantida |
+| `unknown` | Pré-condição temporariamente indisponível, trabalho em fila, limite AA, pós-envio inconclusivo ou legado ambíguo; observar ou reconciliar conforme proveniência. | Mantida |
+| `confirmed` | Evidência semântica concordante nos dois RPCs, receipt canônico <= checkpoint comum `safe`, vínculo e `Transfer` quando aplicáveis. | Consumida, destino creditado |
+| `failed` | Erro ou prazo de preparação interrompida comprovadamente pré-envio, prazo durável sem assinatura recebida, falha on-chain atribuída finalizada ou resultado fictício do simulador. Legado ambíguo mantém reserva mesmo sem hash. | Devolvida à origem |
 
 ### Endpoints
 
@@ -146,7 +148,11 @@ Permite ao browser usar `http("/api/rpc")` como transporte do viem (public clien
 
 // Transaction
 {
-  status: "awaiting_user_signature" | "submitted" | "unknown" | "confirmed" | "failed",
+  status: "processing" | "awaiting_user_signature" | "submitted" | "unknown" | "confirmed" | "failed",
+  broadcastState?: "queued" | "attempted" | "acknowledged" | "observed" | null,
+  // queued: assinado/persistido; attempted: claim, não prova propagação;
+  // acknowledged: ACK validado, não confirmação; observed: decisão on-chain verificada.
+  // null/ausente: histórico sem proveniência; expiração pré-envio não vira observed.
   userOpHash: string | null,      // wallet_to_mb: hash da UserOperation (0x… minúsculo)
   txHash: string | null,          // mb_to_wallet: tx da tesouraria; wallet_to_mb: bundle após confirmação independente
   hash: string | null,            // igual a txHash (compatibilidade)
@@ -154,7 +160,7 @@ Permite ao browser usar `http("/api/rpc")` como transporte do viem (public clien
   fromAddress: string | null,     // tesouraria (mb_to_wallet) ou smart account (wallet_to_mb)
   toAddress: string | null,       // smart account (mb_to_wallet) ou tesouraria (wallet_to_mb)
   amountUnits: string | null,     // inteiro com 6 decimais, ex. "12500000" = 12,50
-  submittedAt: string | null,     // ISO, quando o hash foi registrado
+  submittedAt: string | null,     // ISO do registro durável/hash; não comprova transmissão
   signatureRequest: {             // somente em awaiting_user_signature
     chainId: 11155111,
     token: string,                // contrato fixado na reserva, não a configuração atual
@@ -189,15 +195,15 @@ A assinatura precisa chegar ao servidor antes de `POC_SIGNATURE_TIMEOUT_MS`. A s
 
 ### Observação, expiração e retomada
 
-- O servidor persiste o payload AA e seu hash antes de transmitir. São **três tentativas totais vitalícias por payload**, com contador reivindicado atomicamente antes de cada envio; reinício e ACK não zeram orçamento nem removem bytes. Ao esgotar, remove os bytes e segue em `unknown`, só observando. Legado sem contador de proveniência conhecida não retransmite automaticamente; a tesouraria tem política separada.
-- O token é persistido na reserva (`token_address`) e usado em `signatureRequest`, validação HTTP, preparação, broadcast, observação e vínculo à captura assinada. Legado sem token recuperável por evidência autenticada correspondente exige reconciliação manual, sem liquidação, estorno ou envio automático.
-- `verifyTransfer([readerA, readerB], expected)` usa `ALCHEMY_RPC_URL` e `CONFIRMATION_RPC_URL`: ambos devem concordar exatamente na evidência normalizada, chain ID, transação, receipt, eventos, cabeça `safe` e bloco canônico do receipt, não posterior à cabeça acordada. Isso vale para confirmar **e** para falha on-chain atribuída. Qualquer divergência ou erro mantém `pending`; pode levar minutos, sem bypass.
-- As URLs exigem HTTPS e origens distintas. Essa checagem mínima não comprova independência: o operador seleciona provedores operacionalmente independentes. Conluio ou erro comum às fontes permanece um limite.
+- O servidor persiste payload/hash antes de transmitir (`queued`). `preflightBroadcast` é somente leitura e verifica configuração/dependências/token **antes** do claim; falha nele não consome tentativa. Só depois o claim atômico (`attempted`) autoriza o efeito externo. Um claim não prova propagação; ACK validado (`acknowledged`) não prova inclusão. São **três tentativas totais vitalícias AA por payload**; reinício/ACK não renovam orçamento nem removem bytes. No limite, remove bytes e observa em `unknown`, com backoff de `POC_OBSERVATION_TIMEOUT_MS`. Legado sem orçamento conhecido não retransmite; tesouraria tem política separada.
+- O token é persistido na reserva e usado na assinatura, validação, preparação, broadcast, observação e vínculo à captura assinada. Ausência temporária da chave original do emissor bloqueia a recuperação autenticada; restaurá-la com o binding permite retomar a fase elegível, preservando clocks e proveniência, inclusive payload de tesouraria retido. Não reinicia orçamento nem revive envio legado. Sem token autenticado recuperável, permanece manual, sem liquidação, estorno ou envio automático.
+- `verifyTransfer([readerA, readerB], expected)` exige concordância semântica da evidência Ethereum canônica (normaliza opcionais/derivados equivalentes, rejeita conflitos e evidência obrigatória ausente). Cada cabeça `safe` deve ser coerente; checkpoint comum = `min(safeA.number, safeB.number)`, hash canônico corroborado em ambos. Receipt canônico nos dois e não posterior ao checkpoint. Não exige pontas iguais. Vale para confirmar **e** atribuir falha finalizada; divergência/erro mantém `pending`, sem bypass.
+- As URLs exigem HTTPS e origens normalizadas distintas (case, ponto final DNS, porta padrão, credenciais e caminhos não distinguem origem). O operador escolhe provedores operacionalmente independentes; conluio ou erro comum permanece limite.
 - Em AA, `handleOps` canônico completo deve corresponder às operações e eventos ordenados do bundle; o alvo precisa ter hash/sender exatos e seu próprio segmento de execução. `success: true` exige o `Transfer` reservado; `success: false` só permite estorno de reserva durável atribuída pelo payload assinado. Legado só por hash não estorna automaticamente; confirmação positiva exige vínculo suficiente e token conhecido. `handleAggregatedOps` permanece indeterminado.
-- `candidate_tx_hash` é um localizador privado, persistido para observação mesmo sem histórico/serviço do bundler e substituível por novo candidato. Não integra projeção pública, API ou UI; `txHash` do bundle só é promovido em decisão terminal verificada. Revert genérico de bundle, ACK, receipt ausente ou evento divergente não confirmam nem estornam.
+- Candidato atual e histórico de candidatos de bundle ainda inconclusivos são privados: substituição não apaga localizador anterior potencialmente válido. Sobrevivem a reinício/migrações e são consultados antes de depender do bundler. Não integram API/UI; `txHash` do bundle só é promovido em decisão terminal verificada. Revert genérico de bundle, ACK, receipt ausente ou evento divergente não confirmam nem estornam.
 - A liquidação é um único `UPDATE` protegido pelo status atual; o saldo só se move quando esse `UPDATE` altera exatamente uma linha. Observações simultâneas da mesma operação no mesmo processo são evitadas.
 - `user_op_hash` é único (índice parcial); `tx_hash` é único apenas para envios diretos da tesouraria, pois um bundle pode carregar várias UserOperations.
-- Sem recibo após `POC_OBSERVATION_TIMEOUT_MS`, o status fica `unknown` e o worker continua observando. Assinatura não recebida dentro de `POC_SIGNATURE_TIMEOUT_MS` só permite estorno em operação durável comprovadamente pré-envio. Legado ambíguo, mesmo sem hash, permanece reservado para reconciliação manual.
+- `POC_OBSERVATION_TIMEOUT_MS` cobre a preparação durável interrompida comprovadamente pré-envio em `processing` sem bytes/hash (estorno após o prazo), a observação vencida desde o registro durável (reserva mantida em `unknown`) e o backoff de observação após o limite AA. Assinatura não recebida usa `POC_SIGNATURE_TIMEOUT_MS` só no pré-envio durável. Trabalho já assinado em fila não expira por nenhum prazo de assinatura/preparação. Pós-envio inconclusivo nunca estorna por tempo; falha atribuída deve ser finalizada. Legado ambíguo permanece manual, mesmo sem hash. `timeout` com estorno fictício pertence só ao simulador.
 - `reconcileAll()` processa as pendências de todas as contas; no modo privy, um worker em segundo plano o executa no boot e a cada `POC_RECONCILE_INTERVAL_MS`, retomando operações persistidas antes de um reinício.
 - Mensagens de erro de RPC/bundler são reduzidas antes de persistir/expor; URLs (que podem conter chave de API) são omitidas.
 

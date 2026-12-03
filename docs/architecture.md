@@ -16,7 +16,7 @@ O MB Wallet Bridge demonstra uma ponte contábil entre dois domínios de saldo d
 
 A transferência nunca é considerada concluída pelo simples envio de uma operação. O ledger primeiro reserva o saldo da origem, registra a operação e só liquida o crédito no destino depois de verificar no servidor a evidência on-chain: o receipt da transação da tesouraria (`mb_to_wallet`) ou, em `wallet_to_mb`, a transação RPC do bundle dirigida ao EntryPoint v0.6 por `handleOps`, com o `UserOperationEvent` exato e o `Transfer` no segmento da operação. O bundler apenas ajuda a localizar o bundle. Falha comprovada provoca estorno integral da reserva; ausência ou ambiguidade mantém a reserva em observação.
 
-Tanto confirmação quanto falha on-chain atribuída exigem dois leitores: `ALCHEMY_RPC_URL` (A) e `CONFIRMATION_RPC_URL`. `verifyTransfer([readerA, readerB], expected)` exige evidência normalizada idêntica (chain ID, transação, receipt e eventos), cabeças `safe` concordantes e bloco do receipt canônico em ambos, não posterior à cabeça acordada. Ausência, divergência ou indisponibilidade mantém `pending`. A latência é variável e pode levar minutos, sem modo inseguro para acelerar a demo. HTTPS e origens distintas são apenas o mínimo do validador; o operador precisa selecionar provedores operacionalmente independentes. Conluio ou erro comum permanece fora dessa proteção.
+Tanto confirmação quanto falha on-chain atribuída exigem dois leitores: `ALCHEMY_RPC_URL` (A) e `CONFIRMATION_RPC_URL`. `verifyTransfer([readerA, readerB], expected)` exige concordância semântica da evidência Ethereum canônica (chain ID, transação, receipt e eventos), normalizando representações opcionais/derivadas equivalentes, sem aceitar conflitos ou evidência obrigatória ausente. Cada cabeça `safe` precisa ser coerente. O checkpoint comum é `min(safeA.number, safeB.number)`, com hash canônico corroborado nos dois leitores; o bloco do receipt deve ser canônico em ambos e não posterior ao checkpoint. Não exige pontas iguais. Ausência, divergência ou indisponibilidade mantém `pending`. Pode levar minutos, sem bypass. HTTPS e origens normalizadas distintas são o mínimo validado; o operador seleciona provedores operacionalmente independentes. Conluio ou erro comum permanece um limite.
 
 O sistema não integra sistemas privados do Mercado Bitcoin, ativos reais, mainnet, câmbio ou chaves exportáveis. O contrato usado é um Mock USDC de seis casas decimais, destinado somente à Sepolia.
 
@@ -77,7 +77,7 @@ Os pins de compatibilidade AppKit usados com Privy devem ser mantidos explicitam
  ┌──────────────────── Ethereum Sepolia ───────────────────────────────────┐
  │ Pimlico Bundler ──► EntryPoint v0.6 ──► Coinbase Smart Account          │
  │                                              └──► Mock USDC ERC-20       │
- │ Alchemy RPC: chain, código, factory, logs e receipts                    │
+ │ RPC A + confirmação: chain, cabeças safe e checkpoint canônico comum    │
  └─────────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -110,6 +110,8 @@ export interface WalletProvider {
   activate(accountId: string): string | Promise<string>;      // só simulado
   route(direction, walletAddress, amountCents): TransferRoute; // fixa token/from/to/unidades na reserva
   submit(operation, now): SubmitResult | Promise<SubmitResult>;
+  preflightBroadcast?(operation, signedPayload): Promise<void>; // só leitura, antes do claim
+  broadcast?(operation, signedPayload): Promise<void>; // efeito externo, só depois do claim
   observe(operation, now): ObservationResult | Promise<ObservationResult>; // lança em erro transitório
   signatureRequest(operation): SignatureRequest | null;
 }
@@ -117,11 +119,11 @@ export interface WalletProvider {
 
 - `submit` em `mb_to_wallet` prepara a transação assinada; o ledger persiste bytes e hash antes de o worker transmitir. Em `wallet_to_mb`, pede a assinatura no navegador.
 - `observe` em `wallet_to_mb`:
-  1. tenta o candidato local persistido, mesmo sem histórico ou com erro do bundler; o bundler pode indicar um novo candidato, nunca uma conclusão;
-  2. consulta os dois leitores e exige a concordância e a finalização `safe` descritas acima, calldata canônico completo de `handleOps` no EntryPoint v0.6, operação de hash/sender esperados e eventos canônicos ordenados correspondentes a todas as operações;
+  1. tenta o candidato atual e todo o histórico privado de candidatos inconclusivos persistidos, mesmo sem histórico ou com erro do bundler; o bundler pode indicar um novo candidato, nunca uma conclusão;
+  2. consulta os dois leitores e exige a concordância e o checkpoint comum `safe` descritos acima, calldata canônico completo de `handleOps` no EntryPoint v0.6, operação de hash/sender esperados e eventos canônicos ordenados correspondentes a todas as operações;
   3. aceita o `Transfer(smartAccount → tesouraria, units)` apenas no segmento exato da operação alvo;
-  4. guarda localizadores em `candidate_tx_hash`, privado e substituível; só promove o hash para `tx_hash` público com confirmação ou falha terminal atribuída. `handleAggregatedOps` permanece indeterminado.
-- Erros ou evidência insuficiente retornam `pending`; o ledger mantém a reserva. O payload AA tem **três tentativas totais vitalícias**, reivindicadas atomicamente antes do envio; ACK e reinício não zeram contador nem apagam o payload. Ao esgotar o orçamento, remove os bytes e segue em `unknown`, apenas observando. Legado sem proveniência conhecida do contador nunca retransmite automaticamente. A tesouraria tem política separada.
+  4. substitui o candidato atual sem perder localizadores anteriores ainda inconclusivos; atual e histórico são privados, sobrevivem a reinício e migrações e não integram API/UI. Só promove `tx_hash` público com confirmação ou falha terminal atribuída. `handleAggregatedOps` permanece indeterminado.
+- Erros ou evidência insuficiente retornam `pending`; o ledger mantém a reserva. `preflightBroadcast` verifica somente leitura configuração/dependências/token antes do claim; falha nele não gasta tentativa. Só depois o claim atômico autoriza o `broadcast` potencialmente efetivo. AA tem **três tentativas totais vitalícias**; ACK/reinício não zeram contador nem apagam payload. No limite, remove os bytes, mantém `unknown` e observa com backoff de `POC_OBSERVATION_TIMEOUT_MS`. Legado sem proveniência conhecida nunca retransmite automaticamente. Tesouraria tem política separada.
 
 ### Browser (resumo)
 
@@ -154,7 +156,7 @@ O componente cliente fica em `src/components/privy/`. Antes de assinar, o browse
 | Idempotência | `(account_id, idempotency_key)` é único; reaplicação retorna a mesma transferência. |
 | Hash único | `user_op_hash`, quando existente, é único (índice parcial). `tx_hash` é único para envios diretos da tesouraria; em `wallet_to_mb` ele pode se repetir, pois um bundle pode conter várias UserOperations legítimas — a unicidade da devolução é garantida pelo `user_op_hash`. |
 
-O token é persistido em `token_address` junto da reserva e usado na assinatura, preparação da tesouraria, envio, observação e vínculo da captura autenticada. Trocar `MOCK_USDC_ADDRESS` não altera operações históricas. Uma linha legada cujo token não possa ser recuperado de evidência autenticada correspondente requer reconciliação manual: não liquida, não estorna nem transmite automaticamente.
+O token é persistido em `token_address` junto da reserva e usado na assinatura, preparação da tesouraria, envio, observação e vínculo da captura autenticada. Trocar `MOCK_USDC_ADDRESS` não altera operações históricas. Ausência temporária da chave original do emissor bloqueia recuperação autenticada; ao restaurá-la com o binding, retoma a fase elegível de assinatura, pré-envio ou observação, sem reiniciar relógios/orçamento e sem reviver envio legado. Token irrecuperável permanece manual: não liquida, estorna nem transmite automaticamente. Payload de tesouraria retido deve retomar seu tratamento elegível, não bloquear indefinidamente trabalho posterior.
 
 Em micros, a reconciliação é:
 
@@ -172,27 +174,37 @@ Cada mudança composta de saldo e estado ocorre na mesma transação SQLite (`BE
 ### Estados da transferência
 
 ```text
-mb_to_wallet:  reserva ─► processing ─(tesouraria envia)─► submitted ─(receipt + Transfer)─► confirmed
-                                  └─ preparação falha pré-envio ─► failed  ├─ revert atribuído + safe ─► failed
-                                                                           └─ RPC falha/evidência divergente ─► unknown ─► …
-wallet_to_mb:  reserva ─► awaiting_user_signature ─(userOpHash)─► submitted ─(UserOperationEvent + Transfer)─► confirmed
-                                  └─ durável pré-envio: prazo sem assinatura ─► failed
-                                                                           └─ bundler/RPC falha ─► unknown ─► …
+mb_to_wallet: reserva ─► processing (preparação, NÃO transmissão)
+               ├─ erro ou prazo de preparação durável interrompida pré-envio ─► failed
+               └─ bytes/hash persistidos ─► submitted (fila assinada)
+wallet_to_mb: reserva ─► awaiting_user_signature
+               ├─ prazo durável sem assinatura recebida ─► failed
+               └─ payload/hash persistidos ─► submitted (fila assinada)
+fila ─► preflight somente leitura ─► claim atômico ─► broadcast ─► ACK possível
+         └─ erro: sem gastar tentativa, reserva mantida
+observação independente ─► evidência dual + bloco canônico <= checkpoint safe comum
+               ├─ sucesso atribuído ─► confirmed
+               ├─ falha atribuída finalizada ─► failed
+               └─ inconclusiva / prazo pós-registro / limite AA ─► unknown ─► observar
+legado ambíguo ou token irrecuperável ─► unknown / reconciliação manual, sem estorno
 ```
 
 | Estado | Reserva | Saldo destino | Evidência persistida |
 | --- | --- | --- | --- |
-| `processing` / `awaiting_user_signature` | Mantida | Não altera | chave de idempotência, origem/destino/unidades. |
-| `submitted` / `unknown` | Mantida | Não altera | `tx_hash` da tesouraria ou `user_op_hash`; candidato AA privado em `candidate_tx_hash`, sem exposição na API/UI. |
-| `confirmed` | Consome | Crédito único | evidência concordante dos dois RPCs, bloco canônico `safe` e `tx_hash`. |
-| `failed` | Devolve à origem | Não altera | preparação falha comprovadamente pré-envio, assinatura não recebida no prazo em operação durável comprovadamente pré-envio ou falha on-chain atribuída e finalizada em ambos os leitores. Legado ambíguo mantém reserva para conciliação manual, mesmo sem hash. |
+| `processing` | Mantida | Não altera | Preparação da tesouraria ou processamento simulado; não prova transmissão. |
+| `awaiting_user_signature` | Mantida | Não altera | Reserva durável sem assinatura recebida; prazo próprio. |
+| `submitted` / `unknown` | Mantida | Não altera | Pode ser fila assinada, claim, ACK ou observação inconclusiva. `broadcastState` distingue `queued`, `attempted`, `acknowledged` e `observed`; ACK não é requisito para observação terminal. Histórico sem proveniência pode ser nulo. Claim/ACK não provam propagação. Candidatos e histórico AA são privados. |
+| `confirmed` | Consome | Crédito único | Evidência concordante dos dois RPCs, receipt canônico <= checkpoint comum `safe`. |
+| `failed` | Devolve à origem | Não altera | Erro de preparação ou prazo durável comprovadamente pré-envio, assinatura não recebida no prazo durável, ou falha on-chain atribuída e finalizada. Legado ambíguo mantém reserva mesmo sem hash. |
+
+`POC_OBSERVATION_TIMEOUT_MS` (15 min) tem três usos: (1) desde `createdAt`, expira preparação durável interrompida em `processing` sem bytes/hash, comprovadamente pré-envio; (2) desde `submittedAt` (ou `createdAt` histórico), marca observação vencida como `unknown`, conservando a reserva; (3) determina o próximo intervalo de observação AA após o limite vitalício. `POC_SIGNATURE_TIMEOUT_MS` (10 min) vale só para espera durável de assinatura não recebida. Fila assinada não é preparação interrompida nem espera por assinatura. Nenhum timeout pós-envio estorna; o resultado `timeout` com estorno é fictício, exclusivo do simulador. O worker acorda a cada `POC_RECONCILE_INTERVAL_MS`, mas respeita o agendamento de cada operação.
 
 ### MB → Wallet
 
 1. A API valida sessão, Sepolia, smart account vinculada, valor e `Idempotency-Key`.
 2. Em uma transação SQL: `custodial_cents -= X` e `custodial_reserved += X`; cria `transfer` em `processing` com `from = tesouraria`, `to = smartAccount`.
 3. Fora da transação SQL, a tesouraria (EOA do servidor) assina `MockUSDC.transfer(smartAccount, X * 10_000)`. O servidor persiste a transação assinada e o `txHash` antes de o reconciliador transmitir.
-4. O reconciliador chama `verifyTransfer` com ambos os leitores (receipt e `Transfer` exatos, bloco canônico alcançado pela cabeça `safe` acordada).
+4. O reconciliador chama `verifyTransfer` com ambos os leitores (receipt e `Transfer` exatos, bloco canônico não posterior ao checkpoint `safe` comum).
 5. Se confirmado: `custodial_reserved -= X`, `wallet_cents += X`.
 6. Se falhar de forma comprovada: `custodial_reserved -= X`, `custodial_cents += X`; grava o motivo.
 
@@ -232,11 +244,13 @@ O token de sessão deve ser armazenado com hash, ter expiração e ser invalidad
 | `PRIVY_APP_SECRET` | `privy` | Segredo Privy para validar o token de acesso no servidor. |
 | `PIMLICO_API_KEY` | `privy` | Chave do bundler Pimlico Sepolia. Somente servidor (observação e proxy `/api/rpc`); nunca `NEXT_PUBLIC_`. |
 | `ALCHEMY_RPC_URL` | `privy` | URL HTTPS do RPC Alchemy apontando exclusivamente para Sepolia. Somente servidor. |
-| `CONFIRMATION_RPC_URL` | `privy` | Segundo leitor Sepolia HTTPS, origem distinta de A; independência operacional é responsabilidade do operador. Somente servidor. |
+| `CONFIRMATION_RPC_URL` | `privy` | Segundo leitor explícito Sepolia HTTPS, origem normalizada distinta de A, com suporte `safe` e consulta canônica por número; independência operacional é responsabilidade do operador. Somente servidor. |
 | `MOCK_USDC_ADDRESS` | `privy` | Endereço Sepolia do Mock USDC implantado pela PoC. |
 | `TREASURY_ADDRESS` | `privy` | Endereço Sepolia que recebe tokens no fluxo wallet → MB e origina o fluxo MB → wallet. |
 | `TREASURY_PRIVATE_KEY` | `privy` | Chave da tesouraria de teste (somente servidor). |
 | `MB_DATABASE_PATH` | Opcional | Caminho SQLite exclusivo do modo. Padrões `data/bridge.sqlite` (simulado) e `data/bridge-sepolia.sqlite` (Privy). |
+
+Readiness: `preflight:poc` usa offline o mesmo `readSepoliaConfig` do runtime (incluindo segundo RPC, origens normalizadas e chave/endereço). `diagnose:sepolia` consulta somente leitura Sepolia, `safe`, cabeça canônica e checkpoint comum nos dois leitores, além de contrato, saldos e EntryPoint do bundler, sem endpoints/chaves na saída. Não envia, não autentica Privy e não garante liquidação futura.
 
 Exemplo de configuração local (não versionar `.env.local`):
 

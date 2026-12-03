@@ -13,17 +13,18 @@ Este documento separa procedimentos reproduzíveis de evidência histórica. Res
 | `npm run test:coverage:reservation` | Cobertura do comprovante de reserva; meta mínima de 80% em cada métrica. |
 | `npm run zk:test` e `npm run zk:reservation:test` | Provas reais dos dois circuitos, vínculos esperados e rejeição de adulterações. |
 | `npm audit --omit=dev --audit-level=high` | Advisories de produção na data da execução; não equivale a auditoria formal. |
+| `npx vitest run tests/poc/readiness.test.ts` | Readiness com ambiente e leitores sintéticos: segundo RPC ausente/duplicado/alias/não-HTTPS, chain incorreta, `safe` ausente/não suportado, fonte indisponível e checkpoint divergente. Sem carregar `.env` ou contatar serviços. |
 
 No Windows nativo, use PowerShell e `npm.cmd`, dependências instaladas no próprio Windows e diretório pessoal para arquivos privados. Compatibilidade documentada, workflow configurado ou sucesso no Linux não são evidência de execução Windows: registre os resultados efetivos e a revisão testada separadamente.
 
-O aceite da revisão exige testes focados de dois RPCs concordantes/divergentes e bloco `safe`; token fixado e legado indeterminado manual; candidato privado recuperado após reinício; três tentativas AA totais vitalícias sem reset por ACK/restart; concorrência e orçamento legado desconhecido. Também distingue preparação falha pré-envio, assinatura não recebida antes do envio, falha atribuída finalizada, pós-envio inconclusivo com reserva retida e `timeout` exclusivamente simulado.
+O aceite exige dois RPCs com evidência semanticamente equivalente/divergente, cabeças `safe` desiguais e checkpoint mínimo canônico corroborado; token fixado e recuperação de fase após restaurar chaves originais; histórico privado de candidatos preservado em substituições/reinícios/migrações; preflight somente leitura antes do claim e três tentativas AA vitalícias sem reset por ACK/restart; concorrência e orçamento legado desconhecido. Deve distinguir preparação durável interrompida pelo prazo de observação, assinatura não recebida pré-envio, fila assinada, claim, ACK-only, falha atribuída finalizada, observação vencida com reserva retida, backoff pós-limite e `timeout` exclusivamente simulado.
 
 ## Verificações com a Sepolia
 
 | Verificação | O que faz | Resultado esperado |
 | --- | --- | --- |
-| `npm run preflight:poc` | Presença e formato das variáveis, sem rede e sem imprimir valores. | Tudo OK. |
-| `npm run diagnose:sepolia` | chainId 11155111, bytecode e `decimals() = 6` do token, ETH e mUSDC da tesouraria, Pimlico com EntryPoint v0.6. | Todas as linhas `PASS`. |
+| `npm run preflight:poc` | Offline: mesmo validador do runtime; segundo RPC explícito, dois HTTPS com origens normalizadas distintas, token e chave/endereço da tesouraria, campos Privy presentes. Simulado dispensa configuração externa. Não imprime valores. | Código 0; não certifica serviços. |
+| `npm run diagnose:sepolia` | Somente leitura: Sepolia, `safe`, cabeça canônica por número e checkpoint comum mínimo corroborado em **ambos** os RPCs; bytecode/6 decimais do token, ETH/mUSDC da tesouraria e Pimlico EntryPoint v0.6. Não envia nem imprime endpoints/chaves; não autentica Privy. | Código 0 e todas `PASS` naquele instante; não garante liquidação futura. |
 | `npm run reconcile:onchain` | Somente leitura: compara, por conta, o saldo de wallet do ledger com `balanceOf(smartAccount)` do Mock USDC e mostra os saldos da tesouraria. | Código 0, sem contas `DIVERGENTE`. Depósitos fora do app aparecem como divergência. |
 | `npm run test:integration` | Suíte Sepolia real; leitura por padrão. `POC_INTEGRATION_WRITE=1` envia transações e gasta ativos de teste. Requer autorização e ambiente de teste dedicado. | Resultado novo não registrado aqui. |
 

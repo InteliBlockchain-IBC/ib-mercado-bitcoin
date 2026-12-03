@@ -8,10 +8,10 @@
 
 | Área | Aceite necessário |
 | --- | --- |
-| Evidência on-chain | Dois leitores Sepolia concordam em toda evidência normalizada, cabeça `safe` e bloco canônico, tanto para confirmar quanto para falha atribuída. Divergência mantém reserva. |
-| Configuração | `ALCHEMY_RPC_URL` e `CONFIRMATION_RPC_URL` HTTPS de origens distintas; operador seleciona provedores operacionalmente independentes. Conluio/erro comum permanece limite. |
-| Recuperação | Token persistido, candidato de bundle privado, três tentativas AA totais vitalícias reivindicadas atomicamente, sem reset por ACK/restart. Legado sem orçamento conhecido não retransmite; token indeterminado não liquida, estorna nem transmite automaticamente. |
-| Jornada | Sucesso nos dois sentidos, preparação falha antes do envio, assinatura não recebida pré-envio, pós-envio inconclusivo retendo reserva, falha atribuída finalizada e retomada sem duplicidade. `timeout` com estorno é só simulado. |
+| Evidência on-chain | Dois leitores concordam semanticamente na evidência canônica. Cada cabeça `safe` é coerente; checkpoint mínimo das duas alturas com hash corroborado em ambas e receipt canônico <= checkpoint. Pontas podem diferir; divergência mantém reserva. |
+| Configuração | Preflight offline usa validador do runtime: segundo RPC explícito, HTTPS/origens normalizadas distintas, chave/endereço. Diagnóstico somente leitura verifica Sepolia, `safe` e checkpoint canônico comum em ambos, além de token/saldos/bundler, sem endpoints/chaves na saída. Operador escolhe fontes independentes; conluio/erro comum permanece limite. |
+| Recuperação | Token e fase/proveniência retidos, retomada elegível após restauração autenticada das chaves originais; candidato atual e histórico privado inconclusivo preservados em substituições/reinícios/migrações; preflight somente leitura antes do claim; três tentativas AA vitalícias sem reset por ACK/restart. Legado sem orçamento não retransmite; token irrecuperável permanece manual. |
+| Jornada | Preparação (`processing`, não transmissão), assinatura pendente, fila assinada, claim/ACK-only sem prova de propagação, sucesso dual finalizado, falha pré-envio durável e atribuída finalizada, observação vencida retendo reserva, backoff pós-limite e retomada sem duplicidade. `timeout` com estorno é só simulado. |
 | ZK | Captura assinada, integridade pública, relação privada e vínculo ao `expected` previamente confiado; verificador independente sem SQLite/chave privada. |
 | Validação | Resultados da revisão atual registrados separadamente de evidência histórica; CI Linux e Windows não presumidos verdes. |
 
@@ -38,6 +38,8 @@ O demo deve apresentar pelo menos um sucesso e uma falha ou expiração controla
 4. **Um hash comunicado pelo cliente não liquida saldo.** Ele apenas vincula a operação ao observador; a liquidação exige receipt, rede, contrato, evento, remetente, destinatário e valor validados no servidor.
 5. **Um timeout após o registro do envio mantém a reserva em `unknown`.** O worker continua consultando a rede. O estorno exige falha comprovada ou expiração antes de qualquer transmissão.
 
+`POC_OBSERVATION_TIMEOUT_MS` (15 min) expira preparação durável interrompida comprovadamente pré-envio sem bytes/hash, marca observação vencida desde o registro durável como `unknown` sem estorno e define o backoff de observação após o limite AA. `POC_SIGNATURE_TIMEOUT_MS` (10 min) expira somente a espera durável por assinatura não recebida. Fila já assinada não é nenhum dos dois pré-envios expirantes. Legado ambíguo permanece reservado/manual mesmo sem hash.
+
 ## Fase 0 — Recuperar uma base verde
 
 ### Entregas
@@ -62,11 +64,11 @@ O demo deve apresentar pelo menos um sucesso e uma falha ou expiração controla
 - Criar e financiar a tesouraria de teste com Mock USDC e ETH Sepolia, isolando a chave em variável exclusivamente server-side.
 - Criar projeto Privy, habilitar embedded wallet e configurar origem local/de homologação.
 - Configurar dois RPCs Sepolia (`ALCHEMY_RPC_URL` e `CONFIRMATION_RPC_URL`) e bundler; declarar variáveis sem segredos.
-- Validar configuração, Sepolia, endereços, bytecode e seis decimais; exigir concordância e finalização `safe` para decisões on-chain terminais.
+- Validar configuração offline com `readSepoliaConfig`; diagnóstico somente leitura deve exigir Sepolia, suporte `safe`, cabeça canônica por número e checkpoint comum nos dois RPCs, além de bytecode, seis decimais, tesouraria e EntryPoint.
 
 ### Aceite
 
-- Um comando de diagnóstico consulta a Sepolia e confirma contrato, tesouraria e saldo mínimo de gas/token.
+- `preflight:poc` rejeita segundo RPC ausente/não-HTTPS/alias da mesma origem; `diagnose:sepolia` rejeita chain errada, `safe` ausente/não suportado, checkpoint divergente ou qualquer fonte indisponível. Só leituras: não autentica Privy, não envia transações e não garante liquidação futura.
 - Nenhuma chave, URL privada ou segredo aparece no bundle do cliente, logs ou repositório.
 
 ## Fase 2 — Redesenhar o fluxo persistente
@@ -81,9 +83,9 @@ O demo deve apresentar pelo menos um sucesso e uma falha ou expiração controla
 
 ### Fluxos-alvo
 
-**MB → wallet:** reservar com token fixado → preparar e persistir transação assinada/hash → transmitir → verificar nos dois leitores e aguardar bloco canônico `safe` → liquidar uma vez.
+**MB → wallet:** reservar com token fixado → preparar (`processing`, sem transmissão) → persistir bytes/hash em fila → preflight somente leitura → claim → broadcast/ACK possível → evidência dual e receipt canônico <= checkpoint `safe` comum → liquidar uma vez.
 
-**Wallet → MB:** reservar com token fixado → receber e persistir UserOperation assinada/hash → reivindicar tentativa antes de enviar ao bundler → observar candidatos privados → verificar vínculo, segmento e finalização `safe` nos dois leitores → liquidar uma vez.
+**Wallet → MB:** reservar → receber/persistir UserOperation assinada/hash (`queued`) → preflight somente leitura → claim (`attempted`) → enviar/ACK validado (`acknowledged`, não prova propagação) → observar candidato atual/histórico privado → verificar vínculo/segmento/finalidade dual (`observed`) → liquidar uma vez.
 
 ### Aceite
 

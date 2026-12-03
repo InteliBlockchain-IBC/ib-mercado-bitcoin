@@ -32,9 +32,9 @@ Os testes mínimos devem cobrir saldo insuficiente, valor inválido, truncamento
 
 Validar no servidor a sessão real e sua associação ao endereço. Permitir apenas `chainId = 11155111`, contrato Mock USDC configurado e os endereços previstos para aquela conta. Antes de aceitar o ambiente, verificar bytecode do token e `decimals() === 6`. Não confiar apenas no hash informado pelo navegador.
 
-Confirmação e falha on-chain atribuída exigem concordância exata de dois leitores, `ALCHEMY_RPC_URL` e `CONFIRMATION_RPC_URL`, sobre chain ID, transação, receipt, eventos, cabeça `safe` e bloco canônico do receipt. O bloco precisa estar alcançado pela cabeça acordada; status desconhecido, divergência ou indisponibilidade mantém `pending`. A janela de observação não apaga evidência de um envio que possa confirmar mais tarde. A finalização pode levar minutos, sem bypass para demonstração.
+Confirmação e falha on-chain atribuída exigem concordância semântica de dois leitores sobre chain ID, transação, receipt e eventos. Representações opcionais/derivadas equivalentes são normalizadas; conflitos e ausência de evidência obrigatória não são aceitos. Cada cabeça `safe` deve ser coerente. O checkpoint comum é `min(safeA.number, safeB.number)`, com hash canônico corroborado nos dois; receipt canônico em ambos e não posterior ao checkpoint. Não exige pontas iguais. Status desconhecido, divergência ou indisponibilidade mantém `pending`. Pode levar minutos, sem bypass.
 
-As URLs exigem HTTPS e origens distintas: isso é apenas o mínimo verificável da configuração, não prova independência real. O operador deve escolher provedores operacionalmente independentes. Conluio, comprometimento ou erro comum nas duas fontes continua sendo limite do modelo; dois RPCs não equivalem a um nó próprio verificado.
+As URLs exigem HTTPS e origens normalizadas distintas: case, ponto final DNS, porta 443, credenciais e caminhos não geram independência. `preflight:poc` aplica offline o mesmo validador do runtime, incluindo segundo RPC explícito e chave/endereço. `diagnose:sepolia` consulta Sepolia, suporte `safe`, cabeça canônica por número e checkpoint comum em ambos, além de token/saldos/EntryPoint. É somente leitura, não envia nem imprime endpoints/chaves; não autentica Privy ou garante liquidação futura. O operador seleciona provedores operacionalmente independentes: conluio ou erro comum segue como limite; dois RPCs não equivalem a nó próprio verificado.
 
 Um identificador local não tem prova on-chain. No simulador, `hash` e `explorerUrl` ficam nulos; `simulationId` identifica a operação fictícia. Depois da integração real, construir o link somente para a rede Sepolia e para hashes verificados.
 
@@ -61,18 +61,20 @@ Uma operação sem evidência suficiente pode permanecer em `unknown` com reserv
 
 | Situação | Efeito financeiro |
 | --- | --- |
-| Preparação falha comprovadamente antes de qualquer envio | `failed`, estorno único. |
-| Assinatura não recebida no prazo em operação durável comprovadamente pré-envio | `failed`, estorno único; recusar no popup não encerra sozinho a operação. Legado ambíguo mantém reserva para reconciliação manual, mesmo sem hash. |
-| Broadcast possivelmente realizado, ACK ausente, timeout ou receipt inconclusivo | Reserva retida; observar, sem estorno por tempo. |
-| Falha on-chain atribuída à reserva e finalizada nos dois RPCs | `failed`, estorno único. |
-| Legado ambíguo, token indeterminado ou falha AA sem vínculo durável suficiente | Reconciliação manual, reserva retida; não inferir segurança a partir da configuração atual. |
-| `timeout` escolhido no simulador | `failed` com estorno fictício; não representa uma blockchain. |
+| Erro de preparação comprovadamente pré-envio ou preparação durável interrompida em `processing`, sem bytes/hash, por `POC_OBSERVATION_TIMEOUT_MS` desde a criação | `failed`, estorno único. `processing` é preparação, não transmissão. |
+| Assinatura ainda não recebida em espera durável pré-envio por `POC_SIGNATURE_TIMEOUT_MS` | `failed`, estorno único; recusar no popup não encerra sozinho a operação. |
+| Payload/hash assinados persistidos em fila (`queued`) | Reserva mantida; não é preparação interrompida nem espera de assinatura. `submitted` não prova envio. |
+| Claim (`attempted`), ACK validado (`acknowledged`), broadcast possivelmente realizado ou receipt inconclusivo | Reserva retida; claim/ACK não provam propagação/inclusão. Observação vencida por `POC_OBSERVATION_TIMEOUT_MS` desde `submittedAt` (ou criação histórica) mantém `unknown`, sem estorno por tempo. |
+| Limite AA vitalício alcançado | Bytes removidos, reserva mantida; apenas observação, com próximo intervalo de `POC_OBSERVATION_TIMEOUT_MS`, não um novo orçamento. |
+| Falha on-chain atribuída à reserva e finalizada nos dois RPCs | `failed`, estorno único; `broadcastState: observed`, não aplicável a expiração pré-envio. |
+| Legado ambíguo, token indeterminado ou falha AA sem vínculo durável suficiente | Manual, reserva retida mesmo sem hash; configuração atual não prova segurança. Proveniência de broadcast histórica pode ser nula. |
+| `timeout` escolhido no simulador | `failed` com estorno fictício; não representa blockchain nem usa timeout de observação para decidir falha real. |
 
-O token fica fixado em `token_address` desde a reserva e é usado em todos os caminhos de assinatura, preparação, broadcast, observação e autenticação da captura. A migração só recupera token com evidência autenticada correspondente. Sem isso, não há liquidação, estorno ou transmissão automática.
+O token fica fixado na reserva, usado em assinatura, preparação, broadcast, observação e autenticação da captura. A migração só o recupera de evidência autenticada correspondente. Se as chaves originais do emissor estiverem temporariamente indisponíveis, restaure-as preservando binding e SQLite: a recuperação autenticada retoma a fase elegível e payloads retidos, preservando relógios e proveniência, sem reiniciar orçamento ou reviver envio legado. Token irrecuperável permanece manual, sem liquidação, estorno ou transmissão automática.
 
-O orçamento AA é de **três tentativas totais vitalícias por payload**, reivindicadas atomicamente antes de enviar. Reinício ou ACK não zeram o contador nem apagam o payload; erro de consulta de receipt não impede uma tentativa ainda elegível. Esgotado o orçamento, os bytes são removidos e resta apenas observação em `unknown`. Legado sem proveniência conhecida do contador não retransmite automaticamente. A política da tesouraria é separada.
+`preflightBroadcast` somente leitura precede o claim; erros de configuração/dependência/token não gastam tentativa. O orçamento AA é de **três tentativas totais vitalícias por payload**, reivindicadas atomicamente antes do primeiro efeito externo. Reinício/ACK não zeram contador nem apagam payload; erro de receipt não impede tentativa ainda elegível. No limite, bytes removidos e observação em `unknown` com backoff de `POC_OBSERVATION_TIMEOUT_MS`. Legado sem contador conhecido não retransmite; tesouraria tem política separada.
 
-No fluxo AA, `candidate_tx_hash` persiste um localizador privado, substituível e consultável mesmo sem histórico ou disponibilidade do bundler. Nunca vai à projeção pública/API/UI. Só uma decisão terminal verificada promove `tx_hash`. Um revert genérico de bundle não atribui falha à reserva; metadados do bundler não confirmam nem estornam. `handleOps` completo e canônico precisa corresponder a todas as operações e eventos ordenados, com segmento alvo exato. Mesmo uma falha AA autêntica só estorna uma reserva com vínculo durável suficiente; token indeterminado continua manual.
+Candidato atual e histórico de candidatos inconclusivos são privados e persistentes. Substituir a dica atual não perde hashes antigos ainda potencialmente válidos; todos são observados antes de depender do bundler, inclusive após reinício/migração. Não integram API/UI. Só decisão terminal verificada publica `tx_hash`. Revert genérico de bundle não atribui falha; metadados/ACK não confirmam nem estornam. `handleOps` completo e canônico deve corresponder a todas as operações/eventos ordenados, com segmento alvo exato. Falha AA só estorna reserva com vínculo durável suficiente; token indeterminado continua manual.
 
 ## Prova privada de snapshot
 

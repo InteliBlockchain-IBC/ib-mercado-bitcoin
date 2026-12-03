@@ -14,8 +14,8 @@ Endereço do Mock USDC (6 decimais): `0xbfc1B31e08B80383717FfB71Fc82a68c06Bb4f7d
 
 | Item | Como conferir | Esperado |
 |---|---|---|
-| Formato do ambiente | `npm run preflight:poc` | Tudo OK, nenhum valor impresso. |
-| Rede, token, tesouraria e bundler | `npm run diagnose:sepolia` | Todas as linhas `PASS`. |
+| Configuração offline | `npm run preflight:poc` | Mesmo validador do runtime: segundo RPC explícito, dois HTTPS com origens normalizadas distintas e chave/endereço. Código 0, nenhum valor impresso; sem rede. |
+| Dois leitores, token, tesouraria e bundler | `npm run diagnose:sepolia` | Sepolia, `safe`, cabeça canônica por número e checkpoint comum nos **dois** RPCs, além de token/saldos/EntryPoint; código 0 e todas `PASS`. Somente leitura, não envia. |
 | Ledger × chain | `npm run reconcile:onchain` (somente leitura) | Sai com código 0, sem contas `DIVERGENTE`. Também mostra os saldos on-chain da tesouraria. |
 | ETH da tesouraria | linha de ETH do `diagnose:sepolia` | **≥ 0,02 ETH** (paga o gas de todo envio MB → wallet). |
 | mUSDC da tesouraria | linha de mUSDC do `diagnose:sepolia` | ≥ soma dos valores do sucesso MB → wallet (ex.: 25,00). Veja também a condição da falha MB → wallet (seção 4.2). |
@@ -26,6 +26,8 @@ Endereço do Mock USDC (6 decimais): `0xbfc1B31e08B80383717FfB71Fc82a68c06Bb4f7d
 | Emissor do comprovante | Caminhos das chaves configurados e banco vinculado conforme o guia local | O detalhe de uma nova transferência mostra referência e fingerprint. |
 | Circuito de reserva | `npm run zk:reservation:setup` | Fontes, VK e parâmetros públicos conferidos antes da apresentação. |
 | Dois leitores Sepolia | `ALCHEMY_RPC_URL` e `CONFIRMATION_RPC_URL`, HTTPS de origens distintas, sem projetar os valores | Provedores operacionalmente independentes escolhidos pelo operador; domínios distintos, por si só, não comprovam isso. |
+
+Esses checks observam readiness naquele instante, não garantem liquidação futura nem autenticam Privy. Alias da mesma origem (case, ponto final DNS, porta 443, credenciais/caminho) não contam como segundo leitor. Não prossiga com falha no diagnóstico; escolha fontes com `safe` e consulta canônica por número.
 
 Faça o ensaio com o **mesmo e-mail demo e o mesmo usuário Privy** da apresentação: assim a smart account já está implantada e financiada, e o login Privy por código de e-mail não vira surpresa.
 
@@ -59,6 +61,8 @@ Apresente abertura → sucessos → retomada → falhas → comprovante → ence
 
 A retomada da seção 5 configura `POC_SIGNATURE_TIMEOUT_MS=60000` somente para demonstrar assinatura não recebida **antes do envio**. Esse prazo não acelera a finalização e não autoriza estorno pós-envio.
 
+`POC_OBSERVATION_TIMEOUT_MS` (padrão 15 min) tem três efeitos: expira preparação durável interrompida comprovadamente pré-envio em `processing` sem bytes/hash, com estorno; marca observação vencida desde o registro durável como `unknown`, mantendo reserva; espaça consultas AA após o limite vitalício. Não expira fila já assinada. `processing` é preparação, não transmissão. Claim e ACK-only não provam propagação; não anuncie envio apenas pelo status `submitted`.
+
 
 ---
 
@@ -76,9 +80,9 @@ A retomada da seção 5 configura `POC_SIGNATURE_TIMEOUT_MS=60000` somente para 
 ### 3.2 MB → wallet (tesouraria envia)
 
 1. Em *Transferir*, sentido **Conta MB → wallet**, valor **25,00**.
-2. **Mostrar:** o valor sai do disponível custodial e aparece como **reservado**; o status vai para **Enviada — verificando na Sepolia**, com link *Ver no explorador*.
-3. Abrir o link: a transação da tesouraria (EOA do servidor) chamando `transfer` no Mock USDC. A tesouraria paga o gas.
-4. Aguarde os dois leitores concordarem e o bloco ser alcançado pela cabeça `safe` acordada. Pode levar minutos; só então o status muda para **Confirmada**, com atualização nas duas abas.
+2. **Mostrar:** disponível custodial vira **reservado**; `processing` é preparação. Bytes/hash persistidos formam fila assinada (`queued`); o hash pode existir antes de qualquer send.
+3. Só abra o link quando disponível; a transação da tesouraria chama `transfer` no Mock USDC e a tesouraria paga gas. `attempted` significa claim, `acknowledged` significa ACK validado; nenhum é confirmação nem prova de propagação.
+4. Aguarde os leitores concordarem no checkpoint comum `min(safeA.number, safeB.number)` e no bloco canônico do receipt, não posterior a ele; as pontas podem diferir. Só então há **Confirmada**. Pode levar minutos.
 
 **Dizer:**
 - "O hash e a transação assinada ficam persistidos antes do broadcast. Quem decide é o servidor: dois leitores precisam concordar na transação, receipt, bloco canônico `safe` e `Transfer` com contrato, remetente, destinatário e valor exatos."
@@ -89,12 +93,12 @@ A retomada da seção 5 configura `POC_SIGNATURE_TIMEOUT_MS=60000` somente para 
 
 1. Sentido **Wallet → conta MB**, valor **10,00**. Status **Aguardando assinatura**; o valor fica reservado na wallet.
 2. Clicar em **Assinar no navegador** e aprovar no pop-up da Privy.
-3. Status **UserOperation enviada — aguardando bundler/Sepolia**; depois **Confirmada**. Abrir o link: a transação do bundle (EntryPoint v0.6) com o `Transfer` da smart account para a tesouraria.
+3. Após assinatura, acompanhe fila persistida, tentativa/ACK quando houver e observação. Só depois da evidência finalizada há **Confirmada** e link público do bundle. Não chame `submitted` de ACK ou confirmação.
 4. Conferir na aba do token no Etherscan os transfers mais recentes e, no app, **Saldos reconciliados** ainda com 10.000,00 no total.
 
 **Dizer:**
 - "O navegador assina e registra a UserOperation no endpoint da transferência. O servidor persiste o payload e calcula o hash antes do worker enviar ao bundler; credenciais não saem do servidor."
-- "O bundler só aponta um possível bundle. Candidatos ficam privados, persistem para observação e podem ser substituídos. Os dois RPCs precisam concordar no `handleOps` canônico completo e nos eventos ordenados de todas as operações; o `Transfer` precisa estar no segmento alvo exato. Só uma decisão terminal verificada publica o hash do bundle."
+- "O bundler só aponta um possível bundle. Candidato atual e histórico inconclusivo ficam privados e persistem após substituição/reinício; todos são observados antes de depender do bundler. Os RPCs precisam concordar no `handleOps` completo e nos eventos ordenados; o `Transfer` pertence ao segmento alvo exato. Só decisão terminal verificada publica o hash."
 - "Sem paymaster: a smart account pagou o gas com ETH de teste — repare no saldo de gas no card."
 
 ### 3.4 Comprovante privado da reserva
@@ -145,14 +149,14 @@ Use apenas ambiente de teste dedicado e uma condição pré-ensaiada que faça a
 - Legado com token indeterminado ou vínculo de falha ambíguo exige reconciliação manual, sem liquidação, estorno ou transmissão automática.
 - O `timeout` do laboratório simulado estorna dados fictícios; não representa expiração de transação real.
 
-Um `POC_OBSERVATION_TIMEOUT_MS` curto pode tornar visível `unknown`, mas nunca libera uma reserva pós-envio nem contorna `safe`. Se a condição pré-envio não estiver preparada, apresente a falha no simulado e declare essa diferença; não chame um cenário não executado de demonstrado.
+Um prazo curto de `POC_OBSERVATION_TIMEOUT_MS` pode tornar visível `unknown` na observação inconclusiva e também encurtar o backoff pós-limite AA; não libera reserva pós-envio nem contorna `safe`. Ele só estorna o caso distinto de preparação durável interrompida comprovadamente pré-envio, sem bytes/hash persistidos. Se a condição não estiver preparada, apresente a falha no simulado e declare essa diferença; não chame cenário não executado de demonstrado.
 
 
 ## 5. Retomada após reinício
 
 1. Iniciar um **Conta MB → wallet** de **5,00**.
 2. Enquanto a operação ainda estiver pendente, interrompa o servidor (**Ctrl+C**). Não há janela fixa garantida; se já estiver confirmada, não alegue ter demonstrado recuperação pendente.
-3. **Mostrar:** a rede pode continuar processando com o servidor desligado. Mineração no Etherscan não substitui a concordância dos leitores nem a finalização `safe`.
+3. **Mostrar:** se já houve broadcast, a rede pode continuar processando com o servidor desligado; se estava só preparando ou em fila, isso não prova transmissão. Mineração no explorador não substitui evidência dual e checkpoint `safe`.
 4. Reiniciar já com o timeout curto de assinatura para a seção 4.1:
 
    ```powershell
@@ -160,13 +164,14 @@ Um `POC_OBSERVATION_TIMEOUT_MS` curto pode tornar visível `unknown`, mas nunca 
    ```
 
    (Git Bash: `POC_SIGNATURE_TIMEOUT_MS=60000 npm run dev`.)
-5. A aba reconecta por SSE/polling. O worker retoma a observação da evidência persistida; só confirma quando ambos os RPCs concordam e o bloco alcança `safe`, sem prazo garantido. O crédito de **5,00** ocorre uma vez. `reconcile:onchain` pode indicar divergência transitória enquanto há operações abertas; não ajuste saldos manualmente só por isso.
+5. A aba reconecta por SSE/polling. O worker retoma a fase persistida elegível (assinatura/pré-envio/observação), preservando clocks e proveniência. Se a interrupção ocorreu durante preparação durável sem bytes/hash, o prazo de observação pode falhar/estornar esse pré-envio; fila assinada não é esse caso. Após possível envio, só liquida com evidência dual finalizada, sem prazo garantido. Não ajuste saldos manualmente por divergência transitória de `reconcile:onchain`.
 
 **Dizer (por que funciona):**
 - "Reserva, hash e timestamps estão no **SQLite**, gravados antes de a transação minerar. Nada depende da memória do processo."
 - "Na primeira requisição após subir, o ledger é criado e o worker roda `reconcileAll`, que busca todas as operações pendentes de todas as contas e consulta o receipt."
 - "A liquidação é **protegida por status**: o `UPDATE` só passa se a operação ainda está `processing`/`submitted`/`unknown`, e o saldo só se move se exatamente uma linha mudou. Duas observações simultâneas ou repetidas não creditam duas vezes."
-- "Token, candidato privado e orçamento AA sobrevivem ao reinício. São três tentativas totais vitalícias por payload, não por processo; ACK não reinicia o orçamento nem elimina bytes. Legado sem contador conhecido não retransmite automaticamente."
+- "Token, candidato atual/histórico privado e orçamento AA sobrevivem ao reinício. Preflight somente leitura vem antes do claim, e falha de configuração/dependência/token não gasta tentativa. Há três tentativas AA vitalícias, sem reset por ACK/restart; no limite os bytes somem e a observação continua com backoff de `POC_OBSERVATION_TIMEOUT_MS`. Legado sem contador conhecido não retransmite."
+- "Se a chave original do emissor faltou temporariamente, restaurá-la mantendo o binding permite recuperar token autenticado e fase elegível, sem novos relógios ou envios legados. Token irrecuperável continua manual. Não substitua banco/chave para esconder pendências."
 
 Ao final da demo, feche esse terminal ou rode `Remove-Item Env:POC_SIGNATURE_TIMEOUT_MS` para não carregar o timeout curto adiante.
 
@@ -186,7 +191,7 @@ Ao final da demo, feche esse terminal ou rode `Remove-Item Env:POC_SIGNATURE_TIM
 
 **Por que sem paymaster?** Escopo e simplicidade: o paymaster ficou fora do roadmap. A smart account paga o próprio gas em ETH Sepolia e a tesouraria paga o gas dos envios MB → wallet. Um paymaster patrocinado seria o próximo passo para o usuário não precisar de ETH.
 
-**Por que não confiar no hash do cliente?** Hash é localizador, não prova. Confirmação ou falha on-chain atribuída exige evidência completa concordante dos dois RPCs e bloco canônico alcançado pela mesma cabeça `safe`. Em AA, `handleOps` completo deve corresponder às operações/eventos ordenados, com segmento alvo exato. Falha só estorna reserva durável atribuída; legado ambíguo fica manual. O candidato de bundle é privado até decisão terminal. `handleAggregatedOps` permanece indeterminado.
+**Por que não confiar no hash do cliente?** Hash é localizador, não prova. Confirmação/falha atribuída exige evidência dual concordante e receipt canônico não posterior ao checkpoint `min(safeA.number, safeB.number)`, cujo hash ambos corroboram. Cabeças individuais coerentes não precisam ter a mesma altura. Em AA, `handleOps` completo corresponde a operações/eventos ordenados, com segmento alvo exato. Falha só estorna reserva durável atribuída; legado ambíguo fica manual. Candidato atual e histórico são privados até decisão terminal. `handleAggregatedOps` permanece indeterminado.
 
 **O que é simulado e o que é real?** Simulados: a conta custodial do MB (ledger SQLite), o login demo com código na tela e a tesouraria como representante do MB. Reais: o token Mock USDC na Sepolia, as transações, a smart account, a assinatura Privy e o bundler. Nada usa ativos de valor ou APIs do Mercado Bitcoin.
 

@@ -108,7 +108,7 @@ Todas são gratuitas. Os segredos ficam **somente** no `.env` / `.env.local`, qu
 
 A chave privada precisa estar no formato `0x` + 64 caracteres hexadecimais. O MetaMask exporta sem o `0x`; acrescente-o.
 
-Escolha provedores operacionalmente independentes para A e confirmação. O validador só exige HTTPS e origens distintas; dois domínios do mesmo operador não demonstram independência. Conluio ou erro comum continua sendo um limite. As duas URLs ficam apenas no servidor.
+Escolha provedores operacionalmente independentes para A e confirmação. O validador exige HTTPS e origens normalizadas distintas: case, ponto final DNS, porta 443, credenciais e caminhos não distinguem origem; dois domínios do mesmo operador não demonstram independência. Ambos precisam suportar `safe` e consulta de bloco canônico por número. Conluio/erro comum permanece limite. URLs só no servidor.
 
 ### 3.2 Arquivo `.env`
 
@@ -130,11 +130,13 @@ TREASURY_PRIVATE_KEY=0x...
 MOCK_USDC_ADDRESS=            # preenchido no passo 3.4
 ```
 
-Deixe **uma única** linha `WALLET_PROVIDER`. Valide o formato sem expor valores:
+Deixe **uma única** linha `WALLET_PROVIDER`. Após preencher também `MOCK_USDC_ADDRESS` no passo 3.4, valide offline sem expor valores (antes disso, a ausência do token deve falhar):
 
 ```bash
 npm run preflight:poc
 ```
+
+O preflight usa o mesmo validador do runtime: exige segundo RPC explícito HTTPS, origem normalizada distinta e chave correspondente à tesouraria, além dos demais campos. Não consulta serviços nem certifica readiness de rede. No simulado nenhuma configuração externa é necessária. Não prossiga para o app Privy sem completar também o diagnóstico do passo 3.5.
 
 Configure também `MB_RESERVATION_SIGNING_KEY_PATH` e `MB_RESERVATION_VERIFY_KEY_PATH` com o par local criado no modo simulado. Com o servidor parado, faça o binding do banco Privy, sem transações de rede:
 
@@ -179,7 +181,7 @@ bash scripts/poc/deploy-mock-usdc.sh 5000 0xENDERECO_DO_TOKEN
 npm run diagnose:sepolia
 ```
 
-Todas as linhas devem dar `PASS`: chainId 11155111, bytecode do token, `decimals() = 6`, ETH e mUSDC na tesouraria, e Pimlico aceitando o EntryPoint v0.6. Nenhum segredo é exibido.
+Todas as linhas devem dar `PASS` e o comando sair com código 0: **ambos** os RPCs em Sepolia (11155111), suporte `safe`, cabeça canônica consultável por número e checkpoint comum no mínimo das duas alturas, com hash corroborado; depois bytecode/6 decimais, saldos positivos de ETH/mUSDC na tesouraria e EntryPoint v0.6 do Pimlico. As pontas `safe` não precisam coincidir. O comando é somente leitura, não envia e não imprime endpoints/chaves ou erros brutos de provedores. Não autentica Privy nem garante liquidação futura. Se o segundo leitor estiver indisponível, em chain errada ou sem `safe`, corrija antes de prosseguir.
 
 ### 3.6 Rodar e testar no navegador
 
@@ -193,15 +195,19 @@ Em <http://127.0.0.1:3000>:
 2. **Conectar wallet:** faça o login Privy com o seu e-mail real (o código chega por e-mail). A tela mostra:
    - **Smart account (ERC-4337):** a carteira do usuário, que guarda os tokens;
    - **Assinante (EOA Privy):** a chave que autoriza as operações.
-3. **MB → wallet:** transfira, por exemplo, 10,00. O status vai de *Enviada — verificando na Sepolia* para *Confirmada*, com link do Etherscan. Quem paga o gas é a tesouraria.
+3. **MB → wallet:** transfira, por exemplo, 10,00. `processing` é preparação; bytes/hash persistidos ficam em fila antes do send. Acompanhe pelo servidor até **Confirmada**. Hash e ACK não confirmam saldo; a tesouraria paga gas.
 4. **Financiar a smart account:** envie cerca de **0.01 ETH Sepolia para o endereço da smart account** (não para a EOA). Use o botão *Verificar saldo*.
-5. **Wallet → MB:** transfira, por exemplo, 5,00 e clique em **Assinar no navegador**. A primeira UserOperation também implanta a smart account, por isso gasta mais gas. O status vai de *UserOperation enviada* para *Confirmada*.
+5. **Wallet → MB:** transfira, por exemplo, 5,00 e clique em **Assinar no navegador**. A primeira UserOperation também implanta a smart account e gasta mais gas. A assinatura registrada cria fila persistida; claim/ACK/observação são etapas distintas da confirmação.
 
 A tela se atualiza sozinha por **SSE** (`GET /api/events`) quando o worker do servidor confirma a operação.
 
-Confirmar ou atribuir uma falha on-chain exige que os dois RPCs concordem na evidência e no bloco canônico alcançado pela mesma cabeça `safe`. Reserve minutos, com latência variável, sem promessa de 15–30 segundos ou bypass. O timeout pós-envio conserva a reserva em `unknown`; assinatura não recebida antes do envio e preparação falha pré-envio são casos distintos. `timeout` com estorno é apenas simulado.
+Confirmar ou atribuir falha on-chain exige evidência semântica concordante e receipt canônico nos dois leitores, não posterior ao checkpoint comum `min(safeA.number, safeB.number)`, cujo hash ambos corroboram. Cada cabeça `safe` deve ser coerente, sem exigir pontas iguais. Reserve minutos de latência variável, sem bypass.
 
-O token é fixado por operação; mudar a configuração não redireciona operações antigas. Legado com token indeterminado exige reconciliação manual, sem transmitir, liquidar ou estornar automaticamente. Candidatos de bundle ficam privados até decisão terminal. São três tentativas AA totais vitalícias por payload, não três por reinício ou ACK; legado sem orçamento conhecido só é observado.
+`broadcastState` distingue fila assinada (`queued`), claim (`attempted`, não prova propagação), ACK validado (`acknowledged`, não confirmação) e decisão on-chain verificada (`observed`); histórico pode ser nulo. `submitted` pode ser só fila e `unknown` pode ser pré-condição, limite ou observação inconclusiva. `preflightBroadcast` somente leitura verifica configuração/dependências/token antes do claim; falha nele não gasta tentativa. São três tentativas AA vitalícias, sem reset por ACK/restart; no limite remove bytes e só observa. Legado sem orçamento conhecido não retransmite.
+
+Os três usos de `POC_OBSERVATION_TIMEOUT_MS` (15 min) são: preparação durável interrompida em `processing` sem bytes/hash, comprovadamente pré-envio, expira desde a criação com estorno; observação vencida desde `submittedAt` (ou criação histórica) fica `unknown`/reserva mantida; após o limite AA, espaça a nova observação. `POC_SIGNATURE_TIMEOUT_MS` (10 min) expira só espera durável por assinatura não recebida. Fila já assinada não é preparação interrompida nem espera por assinatura. Depois de possível envio, timeout não estorna: falha precisa ser atribuída e finalizada. Legado ambíguo permanece reservado/manual mesmo sem hash; `timeout` com estorno fictício é só simulado.
+
+O token é fixado por operação; mudar configuração não redireciona histórico. Candidato atual e histórico inconclusivo de bundle são privados e preservados em substituições/reinícios/migrações. Se as chaves originais do emissor faltarem temporariamente, restaure-as com o binding existente: recuperação autenticada retoma fase elegível, payloads e observação preservando clocks/proveniência, sem reviver envio legado. Token irrecuperável fica manual, sem liquidação, estorno ou transmissão automática.
 
 O certificado de reserva autentica a captura assinada, protege os dados públicos e prova a relação privada vinculada ao `expected` previamente confiado. Não prova solvência, reservas bancárias, passivos completos, liquidação on-chain, identidade econômica, honestidade do servidor antes de assinar ou auditoria formal.
 
@@ -220,7 +226,8 @@ Para apresentar a PoC à equipe, siga o [roteiro de demonstração](roteiro-demo
 
 | Sintoma | Causa e solução |
 |---|---|
-| `diagnose:sepolia`: `chainId = 1` | A URL da Alchemy é da mainnet. Use a de **Sepolia** (`eth-sepolia`). |
+| `diagnose:sepolia`: chainId diferente de Sepolia | RPC A ou confirmação aponta para outra rede. Configure ambos para **Sepolia**; o diagnóstico identifica a fonte sem imprimir URL. |
+| Segundo RPC ausente/mesma origem/sem `safe`/indisponível | Preflight rejeita ausência/alias/não-HTTPS; diagnóstico rejeita chain/safe/checkpoint indisponíveis. Escolha fonte independente compatível e repita os dois checks. Não há fallback para uma fonte. |
 | `TREASURY_PRIVATE_KEY deve ter o formato 0x…` | Falta o prefixo `0x`, ou há aspas ou espaços. |
 | `forge: command not found` no WSL | O Foundry está em `~/.foundry/bin`, fora do PATH. Rode `source ~/.bashrc` ou use o script, que já procura lá. |
 | "Uma política de Controle de Aplicativo bloqueou este arquivo" | Smart App Control do Windows. Use o Foundry no WSL. |
@@ -238,8 +245,8 @@ contracts/            Mock USDC (Solidity, somente testnet)
 docs/                 arquitetura, integração (API), segurança, roadmap, validação e este guia
 scripts/
   dev/check-api.mjs           teste HTTP de ponta a ponta contra o servidor local
-  poc/preflight-poc.mjs       valida formato do .env (sem rede)
-  poc/sepolia-diagnostics.mjs valida rede, token, saldos e Pimlico (com rede)
+  poc/preflight-poc.mjs       mesmo validador do runtime, offline e sem valores
+  poc/sepolia-diagnostics.mjs ambos RPCs Sepolia/safe/checkpoint, token, saldos e bundler; somente leitura
   poc/deploy-mock-usdc.sh     deploy + mint do Mock USDC (Foundry)
 src/
   app/                  Next.js: página e rota da API (/api/[...path])
