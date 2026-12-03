@@ -9,6 +9,8 @@ A aplicação não é uma plataforma oficial do Mercado Bitcoin e usa apenas ati
 
 Para instalar e executar nos dois modos, siga [Reproduzir localmente](docs/reproduzir-localmente.md).
 
+**Por: Marcus Felipe dos Santos Valente, Isaac Nicolas Alves da Silva e Rafael Ryu Tati Nakahara.**
+
 ## Executar
 
 Requer **Node.js 24 ou superior** e npm. O banco usa o módulo SQLite nativo do Node.js; algumas versões podem emitir um aviso de API experimental.
@@ -38,6 +40,10 @@ O modo padrão é `simulated`. Para a PoC real, defina `WALLET_PROVIDER=privy` e
 Confirmação e falha on-chain atribuída exigem concordância dos dois leitores sobre transação, receipt, chain ID, eventos e bloco canônico. Cada cabeça `safe` deve ser coerente; o checkpoint comum fica em `min(safeA.number, safeB.number)`, com hash canônico corroborado em ambos. O receipt deve ser canônico nos dois e não posterior a esse checkpoint; as pontas não precisam ter a mesma altura. Isso pode levar minutos, sem bypass. URLs HTTPS de origens normalizadas distintas são apenas o mínimo validado; o operador deve selecionar provedores operacionalmente independentes. Conluio ou erro comum continua sendo um limite. Hash ou ACK não confirma saldo.
 
 Depois de preencher o ambiente, execute `npm run preflight:poc`: valida offline a mesma configuração do runtime, incluindo segundo RPC explícito, HTTPS, origens normalizadas distintas e chave correspondente à tesouraria. Não imprime valores nem consulta serviços. Em seguida, no ambiente Sepolia autorizado, execute `npm run diagnose:sepolia`: somente leitura, exige Sepolia e suporte `safe`/consulta canônica por número nos dois leitores, checkpoint comum, token, saldos da tesouraria e EntryPoint do bundler. Não envia transações nem autentica Privy; resultado positivo é uma observação daquele instante, não garantia de liquidação futura.
+
+Preflight, diagnóstico e servidor devem usar o mesmo modo Next e diretório: shell > `.env.<modo>.local` > `.env.local` > `.env.<modo>` > `.env` (`test` ignora `.env.local`). O padrão dos scripts sem `NODE_ENV` é desenvolvimento; para produção, configure `NODE_ENV=production` também nos checks. Veja os [comandos POSIX/PowerShell](docs/reproduzir-localmente.md#ambiente-e-modo-dos-comandos).
+
+Na devolução AA, o servidor valida o token fixado antes da assinatura e persiste essa proveniência privada; o preflight só repete a leitura se ela faltar. Novos localizadores de bundle são persistidos antes de aguardar leitores: isso permite recuperação de dicas já capturadas, não de histórico nunca descoberto. `submitted`/`unknown` mantêm reserva sem crédito até evidência comum `safe`, mesmo se já houver mineração. Recuperação após restaurar chaves originais cobre fases bloqueadas novas e do esquema predecessor; legado sem prova continua manual.
 
 ### Executar a PoC no navegador (modo `privy`)
 
