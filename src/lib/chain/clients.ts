@@ -107,6 +107,17 @@ function optionalRpcQuantity(value: unknown): bigint | null | undefined {
   return value == null ? value : BigInt(value as string);
 }
 
+/** Execution API type bytes may be padded (0x02) or quantities (0x2).
+ * Absence/null survive; malformed values must never alias formatted type names. */
+function normalizeRpcTransactionType(value: string | null | undefined) {
+  if (value == null) return value;
+  if (typeof value !== "string" || !/^0x[0-9a-fA-F]{1,2}$/.test(value)) {
+    throw new Error("Tipo de transação RPC inválido.");
+  }
+  const key = `0x${Number.parseInt(value.slice(2), 16).toString(16)}`;
+  return Object.hasOwn(transactionType, key) ? transactionType[key as keyof typeof transactionType] : value;
+}
+
 /** Preserve wire absence before viem's null defaults erase it. All other
  * required quantities remain validated by the evidence verifier, not inferred. */
 export function createConfirmationClient(rpcUrl: string, transport: Transport = http(rpcUrl, { retryCount: 0 })): ReceiptReader & PublicClient {
@@ -115,24 +126,28 @@ export function createConfirmationClient(rpcUrl: string, transport: Transport = 
       ...sepolia,
       formatters: {
         transaction: defineTransaction({
-          format: (raw: Omit<RpcTransaction, "yParity"> & { yParity?: unknown }) => ({
-            to: raw.to,
-            // viem omits inapplicable fee fields. Keep supplied contradictions
-            // visible to the verifier instead of silently dropping evidence.
-            gasPrice: optionalRpcQuantity(raw.gasPrice),
-            maxFeePerGas: optionalRpcQuantity(raw.maxFeePerGas),
-            maxPriorityFeePerGas: optionalRpcQuantity(raw.maxPriorityFeePerGas),
-            maxFeePerBlobGas: optionalRpcQuantity(raw.maxFeePerBlobGas),
-            accessList: raw.accessList,
-            ...(raw.type === "0x0" && raw.yParity !== undefined
-              ? { yParity: raw.yParity === null ? null : Number(raw.yParity) } : {}),
-          }),
+          format(raw: Omit<RpcTransaction, "yParity" | "type"> & { type?: string | null; yParity?: unknown }) {
+            const type = normalizeRpcTransactionType(raw.type);
+            return {
+              to: raw.to,
+              type,
+              typeHex: raw.type,
+              // viem omits inapplicable fee fields. Keep supplied contradictions
+              // visible to the verifier instead of silently dropping evidence.
+              gasPrice: optionalRpcQuantity(raw.gasPrice),
+              maxFeePerGas: optionalRpcQuantity(raw.maxFeePerGas),
+              maxPriorityFeePerGas: optionalRpcQuantity(raw.maxPriorityFeePerGas),
+              maxFeePerBlobGas: optionalRpcQuantity(raw.maxFeePerBlobGas),
+              accessList: raw.accessList,
+              ...(type === "legacy"
+                ? { yParity: raw.yParity == null ? raw.yParity : Number(raw.yParity) } : {}),
+            };
+          },
         }),
         transactionReceipt: defineTransactionReceipt({
           format: (raw: Omit<RpcTransactionReceipt, "type"> & { type?: string | null }) => ({
             to: raw.to,
-            type: raw.type == null ? raw.type : Object.hasOwn(transactionType, raw.type)
-              ? transactionType[raw.type as keyof typeof transactionType] : raw.type,
+            type: normalizeRpcTransactionType(raw.type),
           }),
         }),
       },
@@ -230,7 +245,9 @@ export function createSepoliaClients(cfg: SepoliaConfig): {
     transport: http(pimlicoBundlerUrl(cfg.pimlicoApiKey), { retryCount: 0 }),
   });
   const userOperations = createUserOperationReader({
-    getUserOperationReceipt: (args) => bundlerClient.getUserOperationReceipt(args),
+    // A bundler receipt is only a locator, never settlement evidence. The viem
+    // action formats unrelated gas/log fields first and can lose a valid hash.
+    getUserOperationReceipt: ({ hash }) => bundlerClient.request({ method: "eth_getUserOperationReceipt", params: [hash] }),
   });
 
   let validation: Promise<void> | undefined;
@@ -252,13 +269,28 @@ export function createSepoliaClients(cfg: SepoliaConfig): {
     return validation;
   }
 
+  async function validateTokenContract(token: Hex): Promise<void> {
+    let evidence;
+    try {
+      evidence = await Promise.all([
+        readTokenEvidence(publicClient, token),
+        readTokenEvidence(confirmationClient, token),
+      ]);
+    } catch {
+      throw new BridgeError("SEPOLIA_UNAVAILABLE", "Falha ao verificar o contrato nas duas fontes Sepolia.", 503);
+    }
+    if (!evidence.every(validTokenEvidence) || evidence[0][1]!.toLowerCase() !== evidence[1][1]!.toLowerCase()) {
+      throw new BridgeError("INVALID_SEPOLIA_CONFIG", "As duas fontes devem concordar sobre a rede Sepolia, o bytecode e as seis casas decimais do Mock USDC.", 503);
+    }
+  }
+
   return {
     publicClient: publicClient as ReceiptReader & PublicClient,
     confirmationClient: confirmationClient as ReceiptReader & PublicClient,
     treasury,
     userOperations,
     initialize,
-    validateTokenContract: (token) => validateSepolia(publicClient, token),
+    validateTokenContract,
     async preflightBroadcast(operation, signedPayload) {
       if (!validAddress(operation.token ?? undefined)) {
         throw new BridgeError("INDETERMINATE_TOKEN", "Token da operação indeterminado; requer reconciliação manual.", 409);
@@ -266,11 +298,11 @@ export function createSepoliaClients(cfg: SepoliaConfig): {
       if (operation.direction === "mb_to_wallet") {
         await validateSepolia(publicClient, operation.token as Hex);
       } else {
-        // Admission already authenticated the reserved asset and network. AA
-        // dispatch must not consume attempts on redundant primary-RPC reads.
+        // Admission already corroborated the asset on both readers. AA dispatch
+        // must not consume attempts on redundant RPC reads during an outage.
         JSON.parse(signedPayload);
         if (operation.tokenValidated !== true) {
-          await validateSepolia(publicClient, operation.token as Hex);
+          await validateTokenContract(operation.token as Hex);
           return { tokenValidated: true };
         }
       }
@@ -288,14 +320,24 @@ export function createSepoliaClients(cfg: SepoliaConfig): {
   };
 }
 
-export async function validateSepolia(client: Pick<PublicClient, "getChainId" | "getCode" | "readContract">, token: Hex): Promise<void> {
+type TokenContractReader = Pick<PublicClient, "getChainId" | "getCode" | "readContract">;
+
+function readTokenEvidence(client: TokenContractReader, token: Hex) {
+  return Promise.all([
+    client.getChainId(),
+    client.getCode({ address: token }),
+    client.readContract({ address: token, abi: mockUsdcAbi, functionName: "decimals" }),
+  ]);
+}
+
+function validTokenEvidence([chainId, code, decimals]: readonly [number, Hex | undefined, number]) {
+  return chainId === sepolia.id && typeof code === "string"
+    && /^0x(?:[0-9a-fA-F]{2})+$/.test(code) && decimals === MOCK_USDC_DECIMALS;
+}
+
+export async function validateSepolia(client: TokenContractReader, token: Hex): Promise<void> {
   try {
-    const [chainId, code, decimals] = await Promise.all([
-      client.getChainId(),
-      client.getCode({ address: token }),
-      client.readContract({ address: token, abi: mockUsdcAbi, functionName: "decimals" }),
-    ]);
-    if (chainId === sepolia.id && code && code !== "0x" && decimals === MOCK_USDC_DECIMALS) return;
+    if (validTokenEvidence(await readTokenEvidence(client, token))) return;
   } catch {
     throw new BridgeError("SEPOLIA_UNAVAILABLE", "Falha ao verificar a rede e o contrato Mock USDC.", 503);
   }

@@ -436,6 +436,7 @@ test.each([
     const previousBlockHash = `0x${"99".repeat(32)}` as Hex;
     const provider = new PrivyWalletProvider({
       token: TOKEN,
+      validateTokenContract: async () => {},
       treasury: { address: TREASURY, prepareTransfer: async () => ({ txHash: TX }) },
       publicClient: {
         getChainId: async () => 11155111,

@@ -77,6 +77,7 @@ function fakeChain() {
   const broadcast = vi.fn<(operation: PersistedOperation, payload: string) => Promise<void>>().mockResolvedValue(undefined);
   const provider = () => new PrivyWalletProvider({
     token: TOKEN,
+    validateTokenContract: async () => {},
     treasury: { address: TREASURY, prepareTransfer },
     publicClient: {} as never,
     confirmationClient: {} as never,

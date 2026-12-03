@@ -9,7 +9,7 @@ import { encodeTransferCall, parseSignedUserOperation } from "../../src/lib/chai
 import type { ExpectedTransfer, ReceiptReader, UserOperationReceiptLike, VerificationResult } from "../../src/lib/chain/index.ts";
 import { Ledger, getLedger } from "../../src/lib/domain/ledger.ts";
 import { PrivyWalletProvider, createPrivyWalletProvider } from "../../src/lib/wallet/privy-wallet-provider.ts";
-import { registerPrivyFactory, type PersistedOperation } from "../../src/lib/wallet/wallet-provider.ts";
+import { registerPrivyFactory, type BroadcastPreflightResult, type PersistedOperation } from "../../src/lib/wallet/wallet-provider.ts";
 import * as reservationKeyModule from "../../src/lib/server/reservation-key.ts";
 import { register } from "../../src/instrumentation.ts";
 import { POST } from "../../src/app/api/[...path]/route.ts";
@@ -56,7 +56,7 @@ function fixture() {
   const verify = vi.fn(async (_readers: unknown, expected: ExpectedTransfer): Promise<VerificationResult> => expected.txHash === TX ? { status: "confirmed", blockNumber: 1n } : { status: "pending" });
   const getReceipt = vi.fn(async (): Promise<UserOperationReceiptLike | null> => null);
   const broadcast = vi.fn(async (_operation: PersistedOperation, _payload: string) => {});
-  const preflightBroadcast = vi.fn(async (_operation: PersistedOperation, _payload: string) => {});
+  const preflightBroadcast = vi.fn(async (_operation: PersistedOperation, _payload: string): Promise<BroadcastPreflightResult> => ({ tokenValidated: true }));
   const prepareTransfer = vi.fn(async (_to: Hex, _units: bigint, _token?: Hex): Promise<{ txHash: Hex; signedPayload?: Hex }> => ({ txHash: TX }));
   const initialize = vi.fn(async () => {});
   const provider = (token: Hex = TOKEN) => new PrivyWalletProvider({ token, treasury: { address: TREASURY, prepareTransfer }, publicClient, confirmationClient, userOperations: { getUserOperationReceipt: getReceipt }, initialize, preflightBroadcast, broadcast, verify });
@@ -348,7 +348,7 @@ test("readonly preflight failure retains zero-send budget and bytes across resta
     f.reopen();
   }
   assert.equal(f.broadcast.mock.calls.length, 0);
-  f.preflightBroadcast.mockResolvedValue();
+  f.preflightBroadcast.mockResolvedValue({ tokenValidated: true });
   await f.ledger.advance(f.id, NOW + 16_500);
   assert.equal(f.broadcast.mock.calls.length, 1);
   assert.equal(Number(f.ledger.db.prepare("SELECT broadcast_attempts FROM transfers WHERE id=?").get(tx.id)!.broadcast_attempts), 1);
@@ -357,6 +357,29 @@ test("readonly preflight failure retains zero-send budget and bytes across resta
   const settled = await f.ledger.advance(f.id, NOW + 20_500);
   assert.equal(settled.transactions.find(t => t.id === tx.id)!.status, "confirmed");
   assert.equal(settled.balances.walletReserved, "0.00");
+});
+
+test("successful preflight without corroboration cannot claim an unvalidated AA broadcast", async () => {
+  const f = fixture(); const { tx, signed } = await f.queued();
+  f.preflightBroadcast.mockResolvedValue();
+  for (const offset of [500, 4_500]) {
+    await f.ledger.advance(f.id, NOW + offset);
+    const row = f.ledger.db.prepare("SELECT token_contract_validated,broadcast_attempts,signed_payload,created_at,submitted_at FROM transfers WHERE id=?").get(tx.id)!;
+    assert.equal(Number(row.token_contract_validated), 0);
+    assert.equal(Number(row.broadcast_attempts), 0);
+    assert.equal(row.signed_payload, signed.payload);
+    assert.equal(Number(row.created_at), NOW + 300);
+    assert.equal(Number(row.submitted_at), NOW + 400);
+    assert.equal(f.broadcast.mock.calls.length, 0);
+    f.reopen();
+  }
+  f.preflightBroadcast.mockResolvedValue({ tokenValidated: true });
+  await f.ledger.advance(f.id, NOW + 8_500);
+  assert.equal(f.broadcast.mock.calls.length, 1);
+  const row = f.ledger.db.prepare("SELECT token_contract_validated,broadcast_attempts FROM transfers WHERE id=?").get(tx.id)!;
+  assert.equal(Number(row.token_contract_validated), 2);
+  assert.equal(Number(row.broadcast_attempts), 1);
+  assert.equal(f.ledger.state(f.id).balances.walletReserved, "1.00");
 });
 
 test.each(["signing", "queued", "treasury"] as const)("restoring authenticated issuer resumes %s through settlement with original clocks and budget", async phase => {
@@ -549,9 +572,9 @@ test.each(predecessorPhases.flatMap(phase => [false, true].map(sentinelBackup =>
   assert.equal(state.reconciliation.balanced, true);
 });
 
-test("predecessor phase stays recoverable through an intermediate restart without its verification key", async () => {
+test("attributed predecessor phase stays recoverable through an intermediate restart without its verification key", async () => {
   const f = fixture(); const { tx } = await f.queued();
-  f.ledger.db.prepare("UPDATE transfers SET token_address=NULL,status='unknown',settles_at=8640000000000000 WHERE id=?").run(tx.id);
+  f.ledger.db.prepare("UPDATE transfers SET token_address=NULL,status='unknown',settles_at=8640000000000000,failure_reason=? WHERE id=?").run("Contrato histórico indeterminado. A reserva exige conciliação manual.", tx.id);
   f.ledger.db.prepare("DELETE FROM transfer_token_recovery WHERE transfer_id=?").run(tx.id);
   f.reopen(OTHER, false, true);
   f.reopen(OTHER, true);
@@ -561,6 +584,86 @@ test("predecessor phase stays recoverable through an intermediate restart withou
   assert.equal(state.transactions.find(t => t.id === tx.id)!.status, "confirmed");
   assert.equal(state.balances.walletReserved, "0.00");
   assert.equal(state.reconciliation.balanced, true);
+});
+
+test.each((["mb_to_wallet", "wallet_to_mb"] as const).flatMap(direction =>
+  (["confirmed", "failed"] as const).flatMap(outcome => [false, true].map(markerBackup => ({ direction, outcome, markerBackup }))),
+))("already recovered predecessor $direction reaches $outcome (marker backup=$markerBackup)", async ({ direction, outcome, markerBackup }) => {
+  const f = fixture();
+  const tx = direction === "wallet_to_mb"
+    ? (await f.queued()).tx
+    : (await f.ledger.transfer(f.id, { direction, amount: "1" }, "tokenized-predecessor", NOW + 100)).transactions[0];
+  if (direction === "wallet_to_mb") await f.ledger.advance(f.id, NOW + 500);
+  const clocks = "created_at,submitted_at,broadcast_attempts,broadcast_budget_known,signed_payload,user_op_hash,tx_hash,token_address,token_contract_validated,broadcast_state";
+  const before = f.ledger.db.prepare(`SELECT ${clocks} FROM transfers WHERE id=?`).get(tx.id)!;
+  const reason = "Contrato histórico indeterminado. A reserva exige conciliação manual.";
+  f.ledger.db.prepare("UPDATE transfers SET status='unknown',settles_at=8640000000000000,failure_reason=? WHERE id=?").run(reason, tx.id);
+  if (markerBackup) f.ledger.db.prepare("INSERT INTO transfer_token_recovery VALUES(?,?,?,?)").run(tx.id, "unknown", 8640000000000000, reason);
+  const sends = f.broadcast.mock.calls.length;
+  for (let restart = 0; restart < 3; restart++) {
+    f.reopen(OTHER, true);
+    assert.deepEqual(f.ledger.db.prepare(`SELECT ${clocks} FROM transfers WHERE id=?`).get(tx.id), before);
+    assert.equal(f.ledger.db.prepare("SELECT settles_at FROM transfers WHERE id=?").get(tx.id)!.settles_at, before.submitted_at);
+    assert.equal(f.ledger.db.prepare("SELECT 1 FROM transfer_token_recovery WHERE transfer_id=?").get(tx.id), undefined);
+  }
+  f.getReceipt.mockResolvedValue(receipt(CANDIDATE));
+  f.verify.mockResolvedValue(outcome === "confirmed"
+    ? { status: "confirmed", blockNumber: 1n }
+    : { status: "failed", reason: "Attributable synthetic failure", failureEvidence: direction === "wallet_to_mb" ? "user_operation" : "transaction" });
+  const state = await f.ledger.advance(f.id, NOW + 4_500);
+  const current = state.transactions.find(item => item.id === tx.id)!;
+  assert.equal(current.status, outcome);
+  assert.equal(current.settledAt, new Date(NOW + 4_500).toISOString());
+  assert.equal(f.broadcast.mock.calls.length, sends, "terminal evidence must settle without another dispatch");
+  assert.equal(state.balances.custodialReserved, "0.00");
+  assert.equal(state.balances.walletReserved, "0.00");
+  assert.equal(state.balances.custodialAvailable, direction === "mb_to_wallet" ? outcome === "confirmed" ? "9999.00" : "10000.00" : outcome === "confirmed" ? "9991.00" : "9990.00");
+  assert.equal(state.balances.walletAvailable, direction === "mb_to_wallet" ? outcome === "confirmed" ? "1.00" : "0.00" : outcome === "confirmed" ? "9.00" : "10.00");
+  assert.equal(state.reconciliation.balanced, true);
+  f.reopen(OTHER, true);
+  assert.deepEqual(await f.ledger.advance(f.id, NOW + 8_500), state, "a final restart must not settle twice");
+});
+
+test.each([false, true].flatMap(tokenMissing => [false, true].map(markerBackup => ({ tokenMissing, markerBackup }))))(
+  "legacy failure stays a manual hold (token missing=$tokenMissing, stale marker=$markerBackup)", async ({ tokenMissing, markerBackup }) => {
+  const f = fixture(); const { tx } = await f.queued();
+  f.ledger.db.prepare("UPDATE transfers SET simulation_id='legacy-hash',signed_payload=NULL,broadcast_budget_known=0 WHERE id=?").run(tx.id);
+  f.getReceipt.mockResolvedValue(receipt(CANDIDATE));
+  f.verify.mockResolvedValue({ status: "failed", reason: "Legacy failure", failureEvidence: "user_operation" });
+  await f.ledger.advance(f.id, NOW + 500);
+  if (tokenMissing) f.ledger.db.prepare("UPDATE transfers SET token_address=NULL WHERE id=?").run(tx.id);
+  if (markerBackup) f.ledger.db.prepare("INSERT INTO transfer_token_recovery VALUES(?,?,?,?)")
+    .run(tx.id, "unknown", 8640000000000000, "Contrato histórico indeterminado. A reserva exige conciliação manual.");
+  const held = f.ledger.state(f.id);
+  const before = f.ledger.db.prepare("SELECT created_at,submitted_at,settles_at,broadcast_attempts,broadcast_budget_known,signed_payload FROM transfers WHERE id=?").get(tx.id);
+  if (tokenMissing) f.reopen(OTHER, false, true);
+  const reads = f.verify.mock.calls.length;
+  f.verify.mockResolvedValue({ status: "confirmed", blockNumber: 1n });
+  for (let restart = 0; restart < 3; restart++) {
+    f.reopen(OTHER, true);
+    assert.deepEqual(await f.ledger.advance(f.id, NOW + 1_000_000 + restart), held);
+    assert.deepEqual(f.ledger.db.prepare("SELECT created_at,submitted_at,settles_at,broadcast_attempts,broadcast_budget_known,signed_payload FROM transfers WHERE id=?").get(tx.id), before);
+  }
+  assert.equal(f.verify.mock.calls.length, reads);
+  assert.equal(f.broadcast.mock.calls.length, 0);
+  assert.equal(held.balances.walletReserved, "1.00");
+});
+
+test.each([null, "Reserva retida para conciliação manual."].flatMap(reason => [false, true].map(markerBackup => ({ reason, markerBackup }))))(
+  "ambiguous tokenized manual sentinel stays held (reason=$reason, stale marker=$markerBackup)", async ({ reason, markerBackup }) => {
+  const f = fixture(); const { tx } = await f.queued();
+  f.ledger.db.prepare("UPDATE transfers SET status='unknown',settles_at=8640000000000000,failure_reason=? WHERE id=?").run(reason, tx.id);
+  if (markerBackup) f.ledger.db.prepare("INSERT INTO transfer_token_recovery VALUES(?,?,?,?)")
+    .run(tx.id, "unknown", 8640000000000000, "Contrato histórico indeterminado. A reserva exige conciliação manual.");
+  const before = f.ledger.state(f.id);
+  const reads = f.verify.mock.calls.length;
+  for (let restart = 0; restart < 3; restart++) {
+    f.reopen(OTHER, true);
+    assert.deepEqual(await f.ledger.advance(f.id, NOW + 1_000_000 + restart), before);
+  }
+  assert.equal(f.verify.mock.calls.length, reads);
+  assert.equal(f.broadcast.mock.calls.length, 0);
+  assert.equal(before.balances.walletReserved, "1.00");
 });
 
 test.each(["primary", "secondary"])("actual Next startup preserves discovery during %s health outage", async reader => {
@@ -618,4 +721,55 @@ test.each(["primary", "secondary"])("actual Next startup preserves discovery dur
   assert.equal(settled.balances.custodialAvailable, "9991.00");
   assert.equal(settled.reconciliation.balanced, true);
   assert.equal(f.initialize.mock.calls.length, 0);
+});
+
+test.each((["mb_to_wallet", "wallet_to_mb"] as const).flatMap(direction =>
+  [null, "Reserva retida para conciliação manual."].flatMap(reason =>
+    [false, true].map(markerBackup => ({ direction, reason, markerBackup }))),
+).flatMap(row => [false, true].map(missingKey => ({ ...row, missingKey }))))(
+  "manual $direction hold survives token recovery (missing key=$missingKey, reason=$reason, stale marker=$markerBackup)", async ({ direction, reason, markerBackup, missingKey }) => {
+  const f = fixture();
+  const tx = direction === "wallet_to_mb"
+    ? (await f.queued()).tx
+    : (await f.ledger.transfer(f.id, { direction, amount: "1" }, "manual-key-loss", NOW + 100)).transactions[0];
+  f.ledger.db.prepare("UPDATE transfers SET token_address=NULL,status='unknown',settles_at=8640000000000000,failure_reason=? WHERE id=?").run(reason, tx.id);
+  if (markerBackup) f.ledger.db.prepare("INSERT INTO transfer_token_recovery VALUES(?,?,?,?)")
+    .run(tx.id, "unknown", 8640000000000000, "Contrato histórico indeterminado. A reserva exige conciliação manual.");
+  const held = f.ledger.state(f.id);
+  const clocks = "created_at,submitted_at,settles_at,broadcast_attempts,broadcast_budget_known,signed_payload";
+  const before = f.ledger.db.prepare(`SELECT ${clocks} FROM transfers WHERE id=?`).get(tx.id);
+  const reads = f.verify.mock.calls.length, sends = f.broadcast.mock.calls.length;
+  f.getReceipt.mockResolvedValue(receipt(CANDIDATE));
+  f.verify.mockResolvedValue({ status: "confirmed", blockNumber: 1n });
+  for (let restart = 0; restart < 3; restart++) {
+    if (restart === 0 && missingKey) f.reopen(OTHER, false, true);
+    f.reopen(OTHER, true);
+    assert.deepEqual(await f.ledger.advance(f.id, NOW + 1_000_000 + restart), held);
+    assert.deepEqual(f.ledger.db.prepare(`SELECT ${clocks} FROM transfers WHERE id=?`).get(tx.id), before);
+  }
+  assert.equal(f.verify.mock.calls.length, reads);
+  assert.equal(f.broadcast.mock.calls.length, sends);
+});
+
+test.each((["mb_to_wallet", "wallet_to_mb"] as const).flatMap(direction =>
+  [false, true].map(missingKey => ({ direction, missingKey })),
+))("valid saved $direction phase survives token recovery with NULL reason (missing key=$missingKey)", async ({ direction, missingKey }) => {
+  const f = fixture();
+  const tx = direction === "wallet_to_mb"
+    ? (await f.queued()).tx
+    : (await f.ledger.transfer(f.id, { direction, amount: "1" }, "saved-null-phase", NOW + 100)).transactions[0];
+  const phase = f.ledger.db.prepare("SELECT status,settles_at,failure_reason FROM transfers WHERE id=?").get(tx.id)!;
+  f.ledger.db.prepare("INSERT INTO transfer_token_recovery VALUES(?,?,?,?)")
+    .run(tx.id, phase.status!, phase.settles_at!, phase.failure_reason!);
+  f.ledger.db.prepare("UPDATE transfers SET token_address=NULL,status='unknown',settles_at=8640000000000000,failure_reason=NULL WHERE id=?").run(tx.id);
+  if (missingKey) f.reopen(OTHER, false, true);
+  f.reopen(OTHER, true);
+  assert.deepEqual(f.ledger.db.prepare("SELECT status,settles_at,failure_reason FROM transfers WHERE id=?").get(tx.id), phase);
+  f.getReceipt.mockResolvedValue(receipt(CANDIDATE));
+  f.verify.mockResolvedValue({ status: "confirmed", blockNumber: 1n });
+  const state = await f.ledger.advance(f.id, NOW + 4_500);
+  assert.equal(state.transactions.find(item => item.id === tx.id)!.status, "confirmed");
+  assert.equal(state.balances.custodialReserved, "0.00");
+  assert.equal(state.balances.walletReserved, "0.00");
+  assert.equal(state.reconciliation.balanced, true);
 });

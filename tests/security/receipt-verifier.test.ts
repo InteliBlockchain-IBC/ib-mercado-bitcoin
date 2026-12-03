@@ -742,6 +742,76 @@ describe("verifyTransfer: signature quantities through the real viem RPC formatt
   const paddedAuthorizationR = `0x${"0".repeat(63)}3` as const;
   const paddedAuthorizationS = `0x${"0".repeat(63)}4` as const;
 
+  it.each(["success", "reverted"] as const)("normalizes supported type bytes by value for direct %s", async (status) => {
+    for (const type of ["0x0", "0x1", "0x2", "0x3", "0x4"] as const) {
+      const legacy = type === "0x0";
+      const options = {
+        status, legacy,
+        authorization: type === "0x4" ? { r: "0x3", s: "0x4" } : undefined,
+        rpcTransaction: {
+          type,
+          ...(type === "0x1" ? { maxFeePerGas: undefined, maxPriorityFeePerGas: undefined } : {}),
+          ...(type === "0x3" ? { maxFeePerBlobGas: "0x2", blobVersionedHashes: [HASH] } : {}),
+        },
+        rpcReceipt: {
+          type,
+          ...(type === "0x3" ? { blobGasUsed: "0x20000", blobGasPrice: "0x1" } : {}),
+        },
+      };
+      const padded = `0x0${type.slice(2)}`;
+      for (const location of ["receipt", "transaction", "both"] as const) {
+        const equivalent = {
+          ...options,
+          rpcTransaction: { ...options.rpcTransaction, type: location === "receipt" ? type : padded },
+          rpcReceipt: { ...options.rpcReceipt, type: location === "transaction" ? type : padded },
+        };
+        await expect(verifyTransfer([rawSignatureReader(options), rawSignatureReader(equivalent)], expected))
+          .resolves.toMatchObject(status === "success"
+            ? { status: "confirmed", blockNumber: 42n }
+            : { status: "failed", failureEvidence: "transaction" });
+      }
+    }
+  });
+
+  it.each([true, false])("normalizes type bytes for real formatted AA success=%s", async (success) => {
+    const logs = [beforeExecutionLog(), ...(success ? [transferLog()] : []), userOperationEventLog({ success })];
+    const options = {
+      logs,
+      rpcTransaction: { from: BUNDLER, to: ENTRY_POINT_V06, input: HANDLE_OPS_INPUT, type: "0x2" },
+      rpcReceipt: { from: BUNDLER, to: ENTRY_POINT_V06, type: "0x02" },
+    };
+    await expect(verifyTransfer([
+      rawSignatureReader(options),
+      rawSignatureReader({ ...options, rpcTransaction: { ...options.rpcTransaction, type: "0x02" } }),
+    ], expectedUserOperation)).resolves.toMatchObject(success
+      ? { status: "confirmed", blockNumber: 42n }
+      : { status: "failed", failureEvidence: "user_operation" });
+    for (const type of [null, "", "0x", "0xgg", "2", "eip1559", "legacy", "0x0002", "0x05", "0x01", 2]) {
+      for (const location of ["rpcTransaction", "rpcReceipt"] as const) {
+        const invalid = { ...options, [location]: { ...options[location], type } };
+        await expect(verifyTransfer([rawSignatureReader(invalid), rawSignatureReader(invalid)], expectedUserOperation))
+          .resolves.toEqual({ status: "pending" });
+      }
+    }
+  });
+
+  it.each(["success", "reverted"] as const)("does not infer missing or invalid transaction types for %s", async (status) => {
+    for (const type of [undefined, null, "", "0x", "0xgg", "2", "eip1559", "legacy", "0x0002", "0x05", "0x01", 2]) {
+      const options = { status, rpcTransaction: { type } };
+      await expect(verifyTransfer([rawSignatureReader(options), rawSignatureReader(options)], expected))
+        .resolves.toEqual({ status: "pending" });
+    }
+    for (const type of [null, "", "0x", "0xgg", "2", "eip1559", "legacy", "0x0002", "0x05", "0x01", 2]) {
+      const options = { status, rpcReceipt: { type } };
+      await expect(verifyTransfer([rawSignatureReader(options), rawSignatureReader(options)], expected))
+        .resolves.toEqual({ status: "pending" });
+    }
+    const sparse = rawSignatureReader({ status, rpcReceipt: { type: undefined } });
+    expect((await sparse.getTransactionReceipt({ hash: HASH })).type).toBeUndefined();
+    await expect(verifyTransfer([rawSignatureReader({ status }), sparse], expected))
+      .resolves.toMatchObject({ status: status === "success" ? "confirmed" : "failed" });
+  });
+
   it.each(["success", "reverted"] as const)("accepts short and padded transaction scalars for attributed %s", async (status) => {
     const short = rawSignatureReader({ status });
     const padded = rawSignatureReader({ status, r: paddedR, s: paddedS });

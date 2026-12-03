@@ -226,9 +226,9 @@ Os três usos de `POC_OBSERVATION_TIMEOUT_MS` (15 min) são: preparação duráv
 
 O token é fixado por operação; mudar configuração não redireciona histórico. Candidato atual e histórico inconclusivo de bundle são privados e preservados em substituições/reinícios/migrações. Se as chaves originais do emissor faltarem temporariamente, restaure-as com o binding existente: recuperação autenticada retoma fase elegível, payloads e observação preservando clocks/proveniência, sem reviver envio legado. Token irrecuperável fica manual, sem liquidação, estorno ou transmissão automática.
 
-Na produção, a devolução verifica chain ID, bytecode e seis decimais do token fixado antes de oferecer assinatura e guarda prova privada. AA com essa prova não depende de nova leitura primária do token no preflight; sem ela, valida antes do claim e grava o resultado com ele. Não se infere prova de ACK/status. A recuperação cobre fases bloqueadas antigas e novas; restaure o par original sem trocar binding/banco. Localizadores descobertos são gravados antes de aguardar leitores; não há garantia de recuperar dicas nunca capturadas. `submitted` com ACK e receipt abaixo do checkpoint comum `safe` é inconclusivo tanto quanto `unknown`: reserva intacta e sem crédito/`settledAt`, mesmo se o saldo externo já refletir mineração.
+Antes de oferecer assinatura AA, os dois leitores corroboram chain ID, bytecode e seis decimais do token fixado; essa proveniência é privada e durável. Atestação antiga baseada só no primário exige revalidação. Trabalho já corroborado pode retransmitir durante indisponibilidade sem leituras redundantes; sem essa prova, o preflight valida nos dois antes do claim. Falha não gasta tentativa. Hashes de bundle são extraídos da resposta bruta sem depender de campos acessórios, e persistidos antes de aguardar confirmação; não recuperam dicas nunca capturadas. `submitted`/`unknown` continuam reservados e sem crédito até o checkpoint comum `safe`.
 
-Quando há fase salva, a recuperação a reutiliza. No predecessor sem backup de fase, o registro `unknown` bloqueado no sentinela só retoma observação se um hash durável específico da direção atribuir a operação. Preserva horários e tentativas; trabalho sem assinatura ou em voo sem hash, cuja fase seja ambígua, permanece manual, sem recriar assinatura nem estornar.
+Quando há fase salva, a recuperação a reutiliza. Bloqueio predecessor com token autenticado e hash durável específico da direção pode retomar observação mesmo se o token já tiver sido recuperado anteriormente e apenas o agendamento permanecer na sentinela. Preserva horários/tentativas; fase ambígua e falha legada sem atribuição ficam manuais, sem recriar assinatura ou estornar.
 
 Em um perfil de usuário novo, prepare também o CRS público usado pelo SDK ZK antes da apresentação. O cache de parâmetros públicos não contém segredos; não copie chaves privadas nem bancos para suprir esse preparo.
 
@@ -238,8 +238,18 @@ Verificação com rede (depois do teste no navegador):
 
 ```bash
 npm run test:integration   # somente leitura por padrão; POC_INTEGRATION_WRITE=1 envia transações de teste
-npm run reconcile:onchain  # o ledger SQLite deve bater com os saldos on-chain
+NODE_ENV=development npm run reconcile:onchain  # para next dev; production para next start
 ```
+
+Reconciliação exige `NODE_ENV` explícito e `WALLET_PROVIDER=privy`. Execute no mesmo diretório e modo do servidor: shell e precedência Next por modo selecionam RPC/token e `MB_DATABASE_PATH` (ou `data/bridge-sepolia.sqlite`, relativo ao diretório corrente). Banco ausente/configuração inválida: código 2; divergência: 1; confronto consistente: 0. Não exige chave privada nem modifica o SQLite. Código 0 não prova liquidação/solvência; não ajuste saldos por divergência transitória.
+
+No PowerShell, para um servidor iniciado por `npm run dev`:
+
+```powershell
+$env:NODE_ENV = "development"; npm.cmd run reconcile:onchain
+```
+
+Para `next start`, selecione `production` tanto aqui quanto no servidor.
 
 Para apresentar a PoC à equipe, siga o [roteiro de demonstração](roteiro-demo.md).
 

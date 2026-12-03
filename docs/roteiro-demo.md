@@ -16,7 +16,7 @@ Endereço do Mock USDC (6 decimais): `0xbfc1B31e08B80383717FfB71Fc82a68c06Bb4f7d
 |---|---|---|
 | Configuração offline | `npm run preflight:poc` | Mesmo validador do runtime: segundo RPC explícito, dois HTTPS com origens normalizadas distintas e chave/endereço. Código 0, nenhum valor impresso; sem rede. |
 | Dois leitores, token, tesouraria e bundler | `npm run diagnose:sepolia` | Sepolia, `safe`, cabeça canônica por número e checkpoint comum nos **dois** RPCs, além de token/saldos/EntryPoint; código 0 e todas `PASS`. Somente leitura, não envia. |
-| Ledger × chain | `npm run reconcile:onchain` (somente leitura) | Sai com código 0, sem contas `DIVERGENTE`. Também mostra os saldos on-chain da tesouraria. |
+| Ledger × chain | `npm run reconcile:onchain`, mesmo diretório/modo Next e SQLite/token efetivos do servidor | Somente leitura; código 0 sem contas `DIVERGENTE` naquele instante. Não prova liquidação nem autoriza ajustes de saldo. |
 | ETH da tesouraria | linha de ETH do `diagnose:sepolia` | **≥ 0,02 ETH** (paga o gas de todo envio MB → wallet). |
 | mUSDC da tesouraria | linha de mUSDC do `diagnose:sepolia` | ≥ soma dos valores do sucesso MB → wallet (ex.: 25,00). Veja também a condição da falha MB → wallet (seção 4.2). |
 | Gas da smart account do usuário demo | linha *Gas: … ETH Sepolia* no card da wallet | **≥ 0,005 ETH** na **smart account** (não na EOA). A primeira UserOperation também implanta a conta e custa mais. |
@@ -175,8 +175,8 @@ Um prazo curto de `POC_OBSERVATION_TIMEOUT_MS` pode tornar visível `unknown` na
 - "Reserva, hash e timestamps estão no **SQLite**, gravados antes de a transação minerar. Nada depende da memória do processo."
 - "Na primeira requisição após subir, o ledger é criado e o worker roda `reconcileAll`, que busca todas as operações pendentes de todas as contas e consulta o receipt."
 - "A liquidação é **protegida por status**: o `UPDATE` só passa se a operação ainda está `processing`/`submitted`/`unknown`, e o saldo só se move se exatamente uma linha mudou. Duas observações simultâneas ou repetidas não creditam duas vezes."
-- "Token, candidato atual/histórico privado e orçamento AA sobrevivem ao reinício. Preflight somente leitura vem antes do claim, e falha de configuração/dependência/token não gasta tentativa. Há três tentativas AA vitalícias, sem reset por ACK/restart; no limite os bytes somem e a observação continua com backoff de `POC_OBSERVATION_TIMEOUT_MS`. Legado sem contador conhecido não retransmite."
-- "Se a chave original do emissor faltou temporariamente, restaurá-la mantendo o binding permite recuperar token autenticado e fase elegível, sem novos relógios ou envios legados. Token irrecuperável continua manual. Não substitua banco/chave para esconder pendências."
+- "O token reservado só é atestado para AA quando os dois leitores corroboram rede, bytecode e decimais. Atestação antiga baseada só no primário exige revalidação; atestação corroborada sobrevive ao reinício e permite retransmissão autorizada sob indisponibilidade, sem renovar orçamento."
+- "Hashes são extraídos do retorno bruto do bundler e persistidos antes da confirmação; erros em campos acessórios não apagam dicas válidas. Recuperar as chaves originais também retoma observação quando o token já foi recuperado por uma versão anterior e o agendamento ficou na sentinela. Ambiguidade continua manual, sem novos relógios ou estorno por timeout."
 
 Ao final da demo, feche esse terminal ou rode `Remove-Item Env:POC_SIGNATURE_TIMEOUT_MS` para não carregar o timeout curto adiante.
 

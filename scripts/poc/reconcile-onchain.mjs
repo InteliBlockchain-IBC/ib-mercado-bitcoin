@@ -12,21 +12,21 @@
 // - Operações em aberto (processing/submitted/unknown/awaiting_user_signature) podem divergir de forma
 //   transitória: a rede já liquidou e o observador ainda não. Elas são sinalizadas na linha da conta.
 //
-// Ambiente: ambiente > .env.local > .env (sem sobrescrever, sem imprimir valores). Banco:
-// MB_DATABASE_PATH ou data/bridge-sepolia.sqlite, aberto em modo somente leitura. Nunca imprime segredos
-// nem URLs do RPC; e-mails saem mascarados.
+// Ambiente: NODE_ENV explícito (development/production/test), carregado pelo Next no cwd.
+// Exige WALLET_PROVIDER=privy; usa MB_DATABASE_PATH ou data/bridge-sepolia.sqlite no cwd,
+// como getLedger. O banco deve existir e é aberto somente para leitura. Não exige chave privada.
+// Nunca imprime segredos nem URLs do RPC; e-mails saem mascarados.
 import { existsSync } from "node:fs";
 import { resolve } from "node:path";
-import { fileURLToPath } from "node:url";
 import { DatabaseSync } from "node:sqlite";
 import { createPublicClient, formatEther, formatUnits, getAddress, http, isAddress } from "viem";
 import { sepolia } from "viem/chains";
+import { loadEnvFiles } from "./script-env.mjs";
 
 const DECIMALS = 6;
 const UNITS_PER_CENT = 10_000n;
 const SEPOLIA_CHAIN_ID = 11155111;
 const OPEN_STATUSES = new Set(["processing", "awaiting_user_signature", "submitted", "unknown"]);
-const ROOT = fileURLToPath(new URL("../../", import.meta.url));
 
 const erc20Abi = [
   {
@@ -37,17 +37,6 @@ const erc20Abi = [
     outputs: [{ type: "uint256" }],
   },
 ];
-
-function loadEnvFiles() {
-  const loaded = [];
-  for (const name of [".env.local", ".env"]) {
-    const path = resolve(ROOT, name);
-    if (!existsSync(path)) continue;
-    process.loadEnvFile(path);
-    loaded.push(name);
-  }
-  return loaded;
-}
 
 /** Mensagem de erro segura: só o nome do tipo, para não vazar URL/chave embutida. */
 const safeError = (error) => (error && typeof error === "object" && "name" in error ? String(error.name) : "erro");
@@ -62,10 +51,18 @@ function maskEmail(email) {
 const fmt = (units) => formatUnits(units, DECIMALS);
 
 async function main() {
-  const loaded = loadEnvFiles();
-  console.log(loaded.length
-    ? `Info  ${loaded.join(" e ")} carregado(s) (valores não exibidos).`
-    : "Info  nenhum .env/.env.local encontrado; usando apenas o ambiente.");
+  // Sem modo explícito, não é possível distinguir next dev de next start com segurança.
+  const mode = process.env.NODE_ENV;
+  if (!["development", "production", "test"].includes(mode)) {
+    console.log("FAIL  NODE_ENV explícito obrigatório: development, production ou test.");
+    return 2;
+  }
+  loadEnvFiles({ directory: process.cwd(), mode });
+  if (process.env.WALLET_PROVIDER !== "privy") {
+    console.log("FAIL  WALLET_PROVIDER=privy obrigatório para reconciliar Sepolia.");
+    return 2;
+  }
+  console.log(`Info  ambiente Next ${mode} carregado a partir do diretório atual (valores não exibidos).`);
 
   const rpcUrl = process.env.ALCHEMY_RPC_URL?.trim();
   const token = process.env.MOCK_USDC_ADDRESS?.trim();
@@ -79,7 +76,7 @@ async function main() {
     return 2;
   }
 
-  const dbPath = process.env.MB_DATABASE_PATH?.trim() ? resolve(process.env.MB_DATABASE_PATH.trim()) : resolve(ROOT, "data/bridge-sepolia.sqlite");
+  const dbPath = resolve(process.env.MB_DATABASE_PATH?.trim() || "data/bridge-sepolia.sqlite");
   if (!existsSync(dbPath)) {
     console.log("FAIL  banco SQLite não encontrado (MB_DATABASE_PATH ou data/bridge-sepolia.sqlite).");
     return 2;
