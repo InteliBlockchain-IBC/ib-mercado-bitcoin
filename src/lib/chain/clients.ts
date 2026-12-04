@@ -103,6 +103,96 @@ export function readConfirmationRpcConfig(env: Readonly<Record<string, string | 
   return { rpcUrl, confirmationRpcUrl };
 }
 
+const RPC_QUANTITY = /^0x[0-9a-f]+$/i;
+const TRANSACTION_QUANTITIES = [
+  "blockNumber", "blockTimestamp", "chainId", "gas", "gasPrice", "maxFeePerGas",
+  "maxPriorityFeePerGas", "maxFeePerBlobGas", "nonce", "transactionIndex", "value", "v", "yParity",
+] as const;
+const NULLABLE_TRANSACTION_QUANTITIES = ["blockNumber", "blockTimestamp", "transactionIndex"] as const;
+const RECEIPT_QUANTITIES = [
+  "blockNumber", "blockTimestamp", "cumulativeGasUsed", "effectiveGasPrice",
+  "gasUsed", "transactionIndex", "blobGasPrice", "blobGasUsed",
+] as const;
+const LOG_QUANTITIES = ["blockNumber", "blockTimestamp", "logIndex", "transactionIndex"] as const;
+const NULLABLE_LOG_QUANTITIES = ["blockNumber", "blockTimestamp", "logIndex", "transactionIndex"] as const;
+const AUTHORIZATION_QUANTITIES = ["chainId", "nonce", "yParity", "v"] as const;
+const OPTIONAL_TIMESTAMP = ["blockTimestamp"] as const;
+const BLOCK_QUANTITIES = [
+  "baseFeePerGas", "blobGasUsed", "difficulty", "excessBlobGas", "gasLimit",
+  "gasUsed", "number", "size", "timestamp", "totalDifficulty",
+] as const;
+const NULLABLE_BLOCK_QUANTITIES = ["number", "baseFeePerGas", "totalDifficulty", "blobGasUsed", "excessBlobGas"] as const;
+
+function assertRpcQuantity(value: unknown): void {
+  // Never let BigInt/Number coerce arrays, booleans, decimal strings or whitespace.
+  // Padded hexadecimal encodings remain equivalent provider evidence.
+  if (typeof value !== "string" || !RPC_QUANTITY.test(value)) {
+    throw new Error("Quantidade RPC inválida.");
+  }
+}
+
+function rpcRecord(value: unknown): Record<string, unknown> {
+  if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("Objeto RPC inválido.");
+  return value as Record<string, unknown>;
+}
+
+function assertRpcQuantities(raw: Record<string, unknown>, fields: readonly string[], nullable?: readonly string[]): void {
+  for (const field of fields) {
+    const value = raw[field];
+    // Preserve absence for the verifier's required/optional-field policy.
+    if (value === undefined || (value === null && nullable?.includes(field))) continue;
+    assertRpcQuantity(value);
+  }
+}
+
+function assertRpcTransaction(value: unknown): void {
+  const raw = rpcRecord(value);
+  assertRpcQuantities(raw, TRANSACTION_QUANTITIES, NULLABLE_TRANSACTION_QUANTITIES);
+  if (Array.isArray(raw.authorizationList)) {
+    for (const authorization of raw.authorizationList) {
+      const item = rpcRecord(authorization);
+      assertRpcQuantities(item, AUTHORIZATION_QUANTITIES);
+      // viem drops authorization v. Reject contradictions before that evidence
+      // disappears; 0/1 and 27/28 are the supported equivalent parity forms.
+      if (item.v !== undefined) {
+        if (typeof item.yParity !== "string") throw new Error("Paridade de autorização RPC inválida.");
+        const parity = BigInt(item.yParity);
+        const v = BigInt(item.v as string);
+        if (parity > 1n || (v !== parity && v !== parity + 27n)) {
+          throw new Error("Paridade de autorização RPC incoerente.");
+        }
+      }
+    }
+  }
+}
+
+/** Validate the wire result before viem can coerce quantities or discard fields. */
+function assertRpcEvidence(method: string, value: unknown): void {
+  if (method === "eth_chainId") {
+    assertRpcQuantity(value);
+    return;
+  }
+  if (value === null) return; // A missing transaction/receipt/block is not evidence.
+  if (method === "eth_getTransactionByHash") assertRpcTransaction(value);
+  else if (method === "eth_getTransactionReceipt") {
+    const raw = rpcRecord(value);
+    assertRpcQuantities(raw, RECEIPT_QUANTITIES, OPTIONAL_TIMESTAMP);
+    if (Array.isArray(raw.logs)) {
+      for (const log of raw.logs) {
+        assertRpcQuantities(rpcRecord(log), LOG_QUANTITIES, NULLABLE_LOG_QUANTITIES);
+      }
+    }
+  } else if (method === "eth_getBlockByNumber" || method === "eth_getBlockByHash") {
+    const raw = rpcRecord(value);
+    assertRpcQuantities(raw, BLOCK_QUANTITIES, NULLABLE_BLOCK_QUANTITIES);
+    if (Array.isArray(raw.transactions)) {
+      for (const transaction of raw.transactions) {
+        if (typeof transaction !== "string") assertRpcTransaction(transaction);
+      }
+    }
+  }
+}
+
 function optionalRpcQuantity(value: unknown): bigint | null | undefined {
   return value == null ? value : BigInt(value as string);
 }
@@ -118,9 +208,21 @@ function normalizeRpcTransactionType(value: string | null | undefined) {
   return Object.hasOwn(transactionType, key) ? transactionType[key as keyof typeof transactionType] : value;
 }
 
-/** Preserve wire absence before viem's null defaults erase it. All other
- * required quantities remain validated by the evidence verifier, not inferred. */
+/** Preserve wire absence before viem's null defaults erase it, while rejecting
+ * malformed supplied quantities at the transport boundary before any formatter. */
 export function createConfirmationClient(rpcUrl: string, transport: Transport = http(rpcUrl, { retryCount: 0 })): ReceiptReader & PublicClient {
+  const guardedTransport: Transport = (options) => {
+    const upstream = transport(options);
+    return {
+      ...upstream,
+      // This wrapper validates but never transforms the generic RPC result.
+      request: (async (args, requestOptions) => {
+        const result = await upstream.request(args, requestOptions);
+        assertRpcEvidence(args.method, result);
+        return result;
+      }) as typeof upstream.request,
+    };
+  };
   return createPublicClient({
     chain: {
       ...sepolia,
@@ -159,7 +261,7 @@ export function createConfirmationClient(rpcUrl: string, transport: Transport = 
         }),
       },
     },
-    transport,
+    transport: guardedTransport,
   }) as unknown as ReceiptReader & PublicClient;
 }
 

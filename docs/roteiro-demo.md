@@ -17,11 +17,11 @@ Endereço do Mock USDC (6 decimais): `0xbfc1B31e08B80383717FfB71Fc82a68c06Bb4f7d
 | Configuração offline | `npm run poc:profile -- --profile "$PROFILE" -- preflight` | Mesmo validador do runtime; código 0, nenhum valor impresso; sem rede. |
 | Dois leitores, token, tesouraria e bundler | `npm run poc:profile -- --profile "$PROFILE" -- diagnose` | Sepolia, `safe`, checkpoint comum nos dois RPCs, token/saldos/EntryPoint; código 0 e todas `PASS`. Somente leitura. |
 | Ledger × chain | `npm run reconcile:onchain -- --profile "$PROFILE"` | Mesmo perfil retido do startup. Código 2 se não houver atribuição segura ao token único, histórico misto/indeterminado ou nenhuma conta; 1 divergência; 0 igualdade nesse alvo, não liquidação ou solvência. |
-| ETH da tesouraria | linha de ETH do `diagnose:sepolia` | **≥ 0,02 ETH** (paga o gas de todo envio MB → wallet). |
-| mUSDC da tesouraria | linha de mUSDC do `diagnose:sepolia` | ≥ soma dos valores do sucesso MB → wallet (ex.: 25,00). Veja também a condição da falha MB → wallet (seção 4.2). |
+| ETH da tesouraria | linha de ETH do `diagnose` pelo mesmo `$PROFILE` | **≥ 0,02 ETH** (paga o gas de todo envio MB → wallet). |
+| mUSDC da tesouraria | linha de mUSDC do `diagnose` pelo mesmo `$PROFILE` | ≥ soma dos valores do sucesso MB → wallet (ex.: 25,00). Veja também a condição da falha MB → wallet (seção 4.2). |
 | Gas da smart account do usuário demo | linha *Gas: … ETH Sepolia* no card da wallet | **≥ 0,005 ETH** na **smart account** (não na EOA). A primeira UserOperation também implanta a conta e custa mais. |
 | Privy | painel Privy → *Allowed origins* | `http://127.0.0.1:3000` (e `http://localhost:3000`, se for usar). |
-| `.env` | inspeção visual, sem projetar | **Uma única** linha `WALLET_PROVIDER=privy`. |
+| Perfil privado retido | inspeção sem projetar | Mesmo caminho absoluto `$PROFILE`, `databasePath`, `ledgerId`, token e tesouraria autorizados; não recapturar de `.env`. |
 | Ensaio completo | executar este roteiro uma vez | Sucesso nos dois sentidos com o mesmo usuário que será usado no dia. |
 | Emissor do comprovante | Caminhos das chaves configurados e banco vinculado conforme o guia local | O detalhe de uma nova transferência mostra referência e fingerprint. |
 | Circuito de reserva | `npm run zk:reservation:setup` | Fontes, VK e parâmetros públicos conferidos antes da apresentação. |
@@ -42,18 +42,32 @@ Faça o ensaio com o **mesmo e-mail demo e o mesmo usuário Privy** da apresenta
 5. Abra **duas abas** do app com a mesma sessão (para mostrar a sincronização ao vivo) e uma terceira aba com o token no Etherscan.
 6. Feche notificações, gerenciadores de senha e qualquer aba com `.env` ou painéis com chaves.
 
-### Reset seguro (somente se necessário)
+### Nova demonstração sem apagar o ledger (somente se necessário)
 
-O reset local apaga só o ledger; **os saldos on-chain continuam**. Depois de apagar o banco, a mesma conta demo volta com 10.000,00 na custódia e 0 na wallet, mas a smart account do mesmo usuário Privy ainda guarda os tokens recebidos antes: a tela mostra wallet 0 enquanto o Etherscan mostra saldo, e `reconcile:onchain` aponta divergência. Recebimentos fora do app não são importados.
+**Os saldos on-chain continuam** mesmo com um ledger novo. A mesma conta demo volta com 10.000,00 na custódia e 0 na wallet, mas a smart account do mesmo usuário Privy ainda guarda os tokens recebidos antes: a tela mostra wallet 0 enquanto o Etherscan mostra saldo, e `reconcile:onchain` aponta divergência. Recebimentos fora do app não são importados.
 
-Por isso, prefira **não resetar**. Se precisar:
+Por isso, prefira **preservar a demonstração existente**. Se precisar de uma base nova:
 
-1. Pare o servidor (Ctrl+C).
-2. Faça backup: copie `data/bridge-sepolia.sqlite*` para fora de `data/` (ex.: `data-backup-AAAAMMDD/`).
-3. Apague `data/bridge-sepolia.sqlite`, `data/bridge-sepolia.sqlite-wal` e `data/bridge-sepolia.sqlite-shm`.
-4. Use um **e-mail demo novo e um usuário Privy novo** (outro e-mail no login Privy): a smart account será outra, sem tokens herdados. Ela precisa receber ≥ 0,005 ETH Sepolia antes do *wallet → MB*, então faça isso na véspera, não minutos antes.
+1. Pare o servidor (Ctrl+C). Preserve o perfil privado retido e o SQLite indicado exatamente pelo seu `databasePath`; não copie nem apague um banco presumido em `data/`. Para backup, com todos os processos que abrem essa base parados, copie esse arquivo e seus eventuais arquivos `-wal` e `-shm` para armazenamento privado, junto do perfil correspondente.
+2. Escolha um **novo caminho absoluto ainda inexistente**, sem substituir a base anterior. Faça `npm run reservation:key -- bind --database "/caminho/pessoal/nova-demo.sqlite" --public "$MB_RESERVATION_VERIFY_KEY_PATH" --mode privy` com a chave pública preservada.
+3. Guarde um **NOVO perfil privado em outro caminho absoluto**, conforme o [guia](reproduzir-localmente.md#ambiente-e-modo-dos-comandos): `databasePath` é o novo destino e `ledgerId` é o valor efetivamente retornado em JSON por esse binding, nunca o do perfil anterior. Preserve explicitamente modo, ambos RPCs, token e tesouraria autorizados. Só então aponte `$PROFILE` para esse novo arquivo.
+4. Execute `npm run poc:profile -- --profile "$PROFILE" -- preflight`, depois `npm run poc:profile -- --profile "$PROFILE" -- diagnose` e lance `dev` (ou `build`/`start` em produção) pelo mesmo novo perfil. Use também esse arquivo em `npm run reconcile:onchain -- --profile "$PROFILE"` e nos reinícios; não reutilize silenciosamente o perfil antigo.
+5. Use um **e-mail demo novo e um usuário Privy novo** (outro e-mail no login Privy): a smart account será outra, sem tokens herdados. Ela precisa receber ≥ 0,005 ETH Sepolia antes do *wallet → MB*, então faça isso na véspera, não minutos antes.
 
-Se o banco for recriado, faça o binding novamente com a chave pública original antes de transferir. O reset da interface preserva o binding; apagar o SQLite remove também essa configuração.
+No PowerShell, o binding explícito da nova base usa:
+
+```powershell
+npm.cmd run reservation:key -- bind --database "C:\Pasta pessoal\nova-demo.sqlite" --public "$env:MB_RESERVATION_VERIFY_KEY_PATH" --mode privy
+# Crie outro perfil privado com esse databasePath e o ledgerId retornado acima.
+$PROFILE = "C:\Pasta pessoal\nova-demo-startup.json"
+npm.cmd run poc:profile -- --profile "$PROFILE" -- preflight
+npm.cmd run poc:profile -- --profile "$PROFILE" -- diagnose
+npm.cmd run poc:profile -- --profile "$PROFILE" -- dev
+# Em outro terminal, retenha explicitamente o mesmo caminho em $PROFILE:
+npm.cmd run reconcile:onchain -- --profile "$PROFILE"
+```
+
+Use caminhos absolutos nativos e perfil `development` para `dev`; em produção use perfil `production`, `build` e `start` pelo mesmo wrapper. Não há reset de interface no modo Privy; o reset do simulador preserva seu binding.
 
 ---
 

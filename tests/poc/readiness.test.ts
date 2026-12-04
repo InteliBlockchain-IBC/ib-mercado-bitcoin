@@ -1,16 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { privateKeyToAccount } from "viem/accounts";
 import type * as Fs from "node:fs";
-import type * as Viem from "viem";
 
 const mocks = vi.hoisted(() => ({ clients: new Map<string, any>() }));
 // Never inspect or load an operator's env files, even on the pre-fix CLI path.
 vi.mock("node:fs", async (original) => ({ ...await original<typeof Fs>(), existsSync: () => false }));
-vi.mock("viem", async (original) => ({
-  ...await original<typeof Viem>(),
-  http: (url: string) => url,
-  createPublicClient: ({ transport }: { transport: string }) => mocks.clients.get(transport),
-}));
 
 const key = `0x${"12".repeat(32)}` as const;
 const a = "https://primary.invalid/private-primary";
@@ -56,8 +50,8 @@ async function preflight() {
   return module.runPreflight(process.env);
 }
 async function diagnose() {
-  const module = await vi.importActual<{ runDiagnostics(options: { env: NodeJS.ProcessEnv }): Promise<boolean> }>("../../scripts/poc/sepolia-diagnostics.mjs");
-  return module.runDiagnostics({ env: process.env });
+  const module = await vi.importActual<{ runDiagnostics(options: { env: NodeJS.ProcessEnv; createClient?: (url: string) => unknown }): Promise<boolean> }>("../../scripts/poc/sepolia-diagnostics.mjs");
+  return module.runDiagnostics({ env: process.env, createClient: (url) => mocks.clients.get(url) });
 }
 function expectPrivateOutput() {
   const output = lines.join("\n");
@@ -123,5 +117,52 @@ describe("read-only dual-reader readiness", () => {
     if (check === "mUSDC") primary.readContract.mockImplementation(async ({ functionName }: { functionName: string }) => functionName === "decimals" ? 6 : 0n);
     if (check === "bundler") vi.stubGlobal("fetch", async () => ({ ok: true, json: async () => ({ result: [] }) }));
     expect(await diagnose()).toBe(false); expectPrivateOutput();
+  });
+});
+
+describe("diagnostics through real raw RPC formatters", () => {
+  async function rawDiagnostics(source: string, method: string, tag: string | undefined, field: string, value: unknown) {
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const request = JSON.parse(String(init?.body));
+      let result: unknown;
+      if (request.method === "eth_supportedEntryPoints") result = ["0x5FF137D4b0FDCD49DcA30c7CF57E578a026d2789"];
+      else if (request.method === "eth_chainId") result = url === source && method === "eth_chainId" ? value : "0xaa36a7";
+      else if (request.method === "eth_getBlockByNumber") {
+        const requested = request.params[0];
+        result = { number: requested === "safe" ? (url === a ? "0x64" : "0x69") : requested,
+          hash, timestamp: "0x6553f100",
+          ...(url === source && method === request.method && requested === tag ? { [field]: value } : {}) };
+      } else if (request.method === "eth_getCode") result = "0x1234";
+      else if (request.method === "eth_getBalance") result = "0xde0b6b3a7640000";
+      else if (request.method === "eth_call") result = `0x${(request.params[0].data.startsWith("0x313ce567") ? 6n : 10_000_000n).toString(16).padStart(64, "0")}`;
+      else throw new Error("Unexpected synthetic diagnostic request");
+      return new Response(JSON.stringify({ jsonrpc: "2.0", id: request.id, result }), { headers: { "content-type": "application/json" } });
+    }));
+    const module = await vi.importActual<{ runDiagnostics(options: { env: NodeJS.ProcessEnv }): Promise<boolean> }>("../../scripts/poc/sepolia-diagnostics.mjs");
+    return module.runDiagnostics({ env: process.env });
+  }
+
+  it("accepts valid real-formatted unequal safe heads and common checkpoint", async () => {
+    expect(await rawDiagnostics("", "", undefined, "", undefined)).toBe(true);
+    expectPrivateOutput();
+  });
+  it.each([a, b])("rejects malformed raw chainId on %s before formatter coercion", async (source) => {
+    for (const value of [["0xaa36a7"], { value: "0xaa36a7" }, true, null, "11155111", " 0xaa36a7"]) {
+      expect(await rawDiagnostics(source, "eth_chainId", undefined, "", value)).toBe(false);
+      expectPrivateOutput();
+    }
+  });
+  it.each([
+    { source: a, tag: "safe" }, { source: b, tag: "safe" },
+    { source: a, tag: "0x64" }, { source: b, tag: "0x69" }, { source: b, tag: "0x64" },
+  ])("rejects malformed quantities in raw block $tag on $source", async ({ source, tag }) => {
+    for (const field of ["number", "timestamp", "baseFeePerGas", "blobGasUsed", "difficulty",
+      "excessBlobGas", "gasLimit", "gasUsed", "size", "totalDifficulty"]) {
+      for (const value of [["0x64"], { value: "0x64" }, true, false, "100", " 0x64"]) {
+        expect(await rawDiagnostics(source, "eth_getBlockByNumber", tag, field, value), field).toBe(false);
+        expectPrivateOutput();
+      }
+    }
   });
 });

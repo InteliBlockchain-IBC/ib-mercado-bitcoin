@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { encodeAbiParameters, encodeEventTopics, encodeFunctionData, keccak256, parseAbi, toHex, type Hex } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 import { entryPoint06Abi, getUserOperationHash } from "viem/account-abstraction";
-import { createSepoliaClients, encodeTransferCall, ENTRY_POINT_V06, mockUsdcAbi, parseSignedUserOperation } from "../../src/lib/chain/index.ts";
+import { createSepoliaClients, encodeTransferCall, ENTRY_POINT_V06, mockUsdcAbi, parseSignedUserOperation, verifyTransfer } from "../../src/lib/chain/index.ts";
 import { PrivyWalletProvider } from "../../src/lib/wallet/privy-wallet-provider.ts";
 import type { Ledger } from "../../src/lib/domain/ledger.ts";
 import type { PersistedOperation } from "../../src/lib/wallet/wallet-provider.ts";
@@ -69,6 +69,8 @@ function wire(success: boolean) {
     ancillary: { actualGasCost: "0xnot-a-quantity" } as Record<string, unknown>,
     beforeEvidence: undefined as (() => void) | undefined,
     lookup: undefined as (() => Promise<null>) | undefined,
+    directRevert: false,
+    mutate: undefined as ((url: string, method: string, result: unknown) => unknown) | undefined,
   };
   const calls: { url: string; method: string }[] = [];
   vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -100,7 +102,7 @@ function wire(success: boolean) {
         if (hash !== SEED && hash !== BUNDLE) result = null;
         else {
           const seed = hash === SEED;
-          const logs: Log[] = seed ? [transfer(TREASURY, USER)] : [
+          const logs: Log[] = seed ? (options.directRevert ? [] : [transfer(TREASURY, USER)]) : [
             { address: ENTRY_POINT_V06, topics: encodeEventTopics({ abi: eventAbi, eventName: "BeforeExecution" }) as Hex[], data: "0x" },
             ...(success ? [transfer(USER, TREASURY)] : []),
             {
@@ -115,7 +117,7 @@ function wire(success: boolean) {
             gasPrice: "0x2", maxFeePerGas: "0x2", maxPriorityFeePerGas: "0x1", accessList: [], r: "0x1", s: "0x2", yParity: "0x0",
             input: seed ? encodeTransferCall(USER, 1_000_000n) : encodeFunctionData({ abi: entryPoint06Abi, functionName: "handleOps", args: [[signedOperation], TREASURY] }),
           } : {
-            ...common, transactionHash: hash, contractAddress: null, status: "0x1", type: "0x02",
+            ...common, transactionHash: hash, contractAddress: null, status: seed && options.directRevert ? "0x0" : "0x1", type: "0x02",
             gasUsed: "0xc350", cumulativeGasUsed: "0xc350", effectiveGasPrice: "0x2", logsBloom: bloom(logs),
             logs: logs.map((log, index) => ({ ...log, blockHash: BLOCK, blockNumber: "0x2a", transactionHash: hash, transactionIndex: "0x0", logIndex: toHex(index), removed: false })),
           };
@@ -125,6 +127,7 @@ function wire(success: boolean) {
       } else if (request.method === "eth_sendUserOperation") result = USER_OP;
       else throw new Error("Unexpected synthetic RPC request");
     }
+    if (options.mutate) result = options.mutate(url, request.method, result);
     return new Response(JSON.stringify({ jsonrpc: "2.0", id: request.id, result }), { headers: { "content-type": "application/json" } });
   }));
   return { options, calls };
@@ -247,5 +250,54 @@ describe("raw bundler locators through createSepoliaClients", () => {
     expect(result).toEqual({ status: "pending", candidateTxHash: FALSE_HASH });
     expect(result).not.toHaveProperty("txHash");
     expect(persist).toHaveBeenCalledWith(FALSE_HASH);
+  });
+});
+
+describe("HTTP wire numeric quorum", () => {
+  it.each([
+    { kind: "direct confirmation", aa: false, success: true },
+    { kind: "direct revert", aa: false, success: false },
+    { kind: "AA confirmation", aa: true, success: true },
+    { kind: "AA target failure", aa: true, success: false },
+  ])("keeps $kind pending with one malformed HTTP reader in either position", async ({ aa, success }) => {
+    const { options } = wire(success);
+    options.directRevert = !aa && !success;
+    const { publicClient, confirmationClient } = createSepoliaClients(config);
+    const readers = [publicClient, confirmationClient] as const;
+    const expected = {
+      txHash: aa ? BUNDLE : SEED, token: TOKEN, from: aa ? USER : TREASURY,
+      to: aa ? TREASURY : USER, units: 1_000_000n, chainId: 11155111,
+      ...(aa ? { userOperation: { hash: USER_OP, sender: USER, entryPoint: ENTRY_POINT_V06 } } : {}),
+    };
+    await expect(verifyTransfer(readers, expected)).resolves.toMatchObject(success
+      ? { status: "confirmed", blockNumber: 42n }
+      : { status: "failed", failureEvidence: aa ? "user_operation" : "transaction" });
+    for (const source of [config.rpcUrl, config.confirmationRpcUrl]) {
+      for (const [method, fields] of [
+        ["eth_getTransactionByHash", { gas: ["0x186a0"] }],
+        ["eth_getTransactionByHash", { nonce: false }],
+        ["eth_getTransactionByHash", { yParity: null }],
+        ["eth_getTransactionByHash", { maxFeePerBlobGas: false }],
+        ["eth_getTransactionReceipt", { gasUsed: ["0xc350"] }],
+        ["eth_getTransactionReceipt", { cumulativeGasUsed: "50000" }],
+        ["eth_getTransactionReceipt", { blobGasUsed: false }],
+        ["eth_getBlockByNumber", { timestamp: ["0x6553f100"] }],
+        ["eth_getBlockByNumber", { baseFeePerGas: false }],
+      ] as const) {
+        options.mutate = (url, requested, result) => url === source && requested === method
+          ? { ...(result as object), ...fields } : result;
+        await expect(verifyTransfer(readers, expected), `${source}.${method}`).resolves.toEqual({ status: "pending" });
+      }
+      if (aa || success) {
+        options.mutate = (url, method, result) => {
+          if (url !== source || method !== "eth_getTransactionReceipt") return result;
+          const receipt = result as { logs: object[] };
+          return { ...receipt, logs: receipt.logs.map(log => ({ ...log, transactionIndex: ["0x0"] })) };
+        };
+        await expect(verifyTransfer(readers, expected)).resolves.toEqual({ status: "pending" });
+      }
+      options.mutate = (url, method, result) => url === source && method === "eth_chainId" ? ["0xaa36a7"] : result;
+      await expect(verifyTransfer(readers, expected)).resolves.toEqual({ status: "pending" });
+    }
   });
 });

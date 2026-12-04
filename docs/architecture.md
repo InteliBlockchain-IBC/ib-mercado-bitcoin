@@ -253,9 +253,11 @@ O token de sessão deve ser armazenado com hash, ter expiração e ser invalidad
 | `MOCK_USDC_ADDRESS` | `privy` | Endereço Sepolia do Mock USDC implantado pela PoC. |
 | `TREASURY_ADDRESS` | `privy` | Endereço Sepolia que recebe tokens no fluxo wallet → MB e origina o fluxo MB → wallet. |
 | `TREASURY_PRIVATE_KEY` | `privy` | Chave da tesouraria de teste (somente servidor). |
-| `MB_DATABASE_PATH` | Opcional | Caminho SQLite exclusivo do modo. Padrões `data/bridge.sqlite` (simulado) e `data/bridge-sepolia.sqlite` (Privy). |
+| `MB_DATABASE_PATH` | Simulado: opcional; Privy: fixado pelo perfil | No simulado, padrão `data/bridge.sqlite`. No Privy, o wrapper aplica exclusivamente o `databasePath` absoluto do perfil privado retido. |
 
-Readiness: `preflight:poc` usa offline o mesmo `readSepoliaConfig` do runtime (incluindo segundo RPC, origens normalizadas e chave/endereço). `diagnose:sepolia` consulta somente leitura Sepolia, `safe`, cabeça canônica e checkpoint comum nos dois leitores, além de contrato, saldos e EntryPoint do bundler, sem endpoints/chaves na saída. Não envia, não autentica Privy e não garante liquidação futura.
+No Privy, retenha o mesmo perfil privado para `npm run poc:profile -- --profile "$PROFILE" -- preflight`, `npm run poc:profile -- --profile "$PROFILE" -- diagnose` e `dev` (ou `build`/`start` em produção), reinícios e `npm run reconcile:onchain -- --profile "$PROFILE"`. O perfil fixa SQLite, identidade de binding, ambos RPCs, token e tesouraria; não recapture o alvo de `.env`. Importação exige destino explícito e identidade correspondente. Uma base nova exige binding nesse novo destino e **novo perfil** com o `ledgerId` efetivamente retornado; preserve a base e o perfil anteriores, conforme o [guia operacional](reproduzir-localmente.md#ambiente-e-modo-dos-comandos).
+
+Readiness: `preflight` pelo wrapper usa offline o mesmo `readSepoliaConfig` do runtime (incluindo segundo RPC, origens normalizadas e chave/endereço). `diagnose` pelo mesmo perfil consulta somente leitura Sepolia, `safe`, cabeça canônica e checkpoint comum nos dois leitores, além de contrato, saldos e EntryPoint do bundler, sem endpoints/chaves na saída. Não envia, não autentica Privy e não garante liquidação futura. O simulado continua sem serviços externos nem segundo RPC.
 
 Exemplo de configuração local (não versionar `.env.local`):
 

@@ -1,6 +1,6 @@
 // Somente leitura. Nunca imprime endpoints, chaves ou erros brutos do provedor.
-import { createPublicClient, formatEther, formatUnits, http } from "viem";
-import { readSepoliaConfig, pimlicoBundlerUrl } from "../../src/lib/chain/clients.ts";
+import { formatEther, formatUnits, http } from "viem";
+import { createConfirmationClient, readSepoliaConfig, pimlicoBundlerUrl } from "../../src/lib/chain/clients.ts";
 import { isMainScript, loadEnvFiles } from "./script-env.mjs";
 
 const SEPOLIA_CHAIN_ID = 11155111;
@@ -21,7 +21,7 @@ function validBlock(block, number) {
 /** Dependencies are injectable; importing this module never loads env or calls a service. */
 export async function runDiagnostics({
   env = process.env,
-  createClient = (url) => createPublicClient({ transport: http(url, { retryCount: 1, timeout: 15_000 }) }),
+  createClient = (url) => createConfirmationClient(url, http(url, { retryCount: 1, timeout: 15_000 })),
   fetchRpc = fetch,
 } = {}) {
   let failures = 0;

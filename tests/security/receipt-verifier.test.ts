@@ -171,6 +171,9 @@ function rawSignatureReader(opts: {
   rpcReceipt?: Record<string, unknown>;
   rpcLog?: Record<string, unknown>;
   rpcBlock?: Record<string, unknown>;
+  rpcChainId?: unknown;
+  rpcBlockAt?: { tag: string; fields: Record<string, unknown> };
+  blockByHash?: boolean;
   safe?: Block;
   canonicalBlocks?: Record<string, Partial<Block> | null>;
   logs?: Log[];
@@ -182,7 +185,7 @@ function rawSignatureReader(opts: {
   ]);
   const client = createConfirmationClient("https://synthetic.invalid", custom({
       async request({ method, params }) {
-        if (method === "eth_chainId") return "0xaa36a7";
+        if (method === "eth_chainId") return Object.hasOwn(opts, "rpcChainId") ? opts.rpcChainId : "0xaa36a7";
         if (method === "eth_getTransactionByHash") return {
           hash: HASH, blockHash: BLOCK_HASH, blockNumber: "0x2a", transactionIndex: "0x0",
           from: FROM, to: TOKEN, input: encodeTransferCall(TO, 1_000_000n),
@@ -209,8 +212,8 @@ function rawSignatureReader(opts: {
           })),
           ...opts.rpcReceipt,
         };
-        if (method === "eth_getBlockByNumber") {
-          const tag = (params as readonly string[])[0];
+        if (method === "eth_getBlockByNumber" || method === "eth_getBlockByHash") {
+          const tag = method === "eth_getBlockByHash" ? "0x2a" : (params as readonly string[])[0];
           const number = tag === "safe" ? opts.safe?.number ?? 42n : BigInt(tag);
           const canonical = opts.canonicalBlocks?.[String(number)];
           if (canonical === null) return null;
@@ -227,6 +230,7 @@ function rawSignatureReader(opts: {
             sha3Uncles: OTHER_HASH, size: "0x1", stateRoot: HASH,
             transactions: [HASH], transactionsRoot: HASH, uncles: [],
             ...opts.rpcBlock,
+            ...(opts.rpcBlockAt?.tag === tag ? opts.rpcBlockAt.fields : {}),
           };
         }
         throw new Error("Unexpected synthetic RPC method");
@@ -236,7 +240,8 @@ function rawSignatureReader(opts: {
     getChainId: () => client.getChainId(),
     getTransaction: (args) => client.getTransaction(args),
     getTransactionReceipt: async (args) => await client.getTransactionReceipt(args) as TransferReceipt,
-    getBlock: (args) => client.getBlock(args),
+    getBlock: (args) => opts.blockByHash && "blockNumber" in args && args.blockNumber === 42n
+      ? client.getBlock({ blockHash: BLOCK_HASH }) : client.getBlock(args),
   };
 }
 
@@ -1177,5 +1182,182 @@ describe("verifyTransfer: signature quantities through the real viem RPC formatt
       ...expected, from: STRANGER,
       userOperation: { hash: OTHER_OP_HASH, sender: STRANGER, entryPoint: ENTRY_POINT_V06 },
     })).resolves.toEqual({ status: "pending" });
+  });
+});
+
+describe("verifyTransfer: raw numeric evidence before viem coercion", () => {
+  type Options = NonNullable<Parameters<typeof rawSignatureReader>[0]>;
+  // Independent wire inventory, not derived from the production validator.
+  const transactionQuantities = {
+    blockNumber: "0x2a", transactionIndex: "0x0", blockTimestamp: "0x6553f100",
+    chainId: "0xaa36a7", gas: "0x186a0", gasPrice: "0x2", maxFeePerGas: "0x2",
+    maxPriorityFeePerGas: "0x1", maxFeePerBlobGas: "0x0", nonce: "0x0",
+    value: "0x0", v: "0x0", yParity: "0x0",
+  };
+  const receiptQuantities = {
+    blockNumber: "0x2a", transactionIndex: "0x0", blockTimestamp: "0x6553f100",
+    cumulativeGasUsed: "0xc350", effectiveGasPrice: "0x2", gasUsed: "0xc350",
+    blobGasPrice: "0x0", blobGasUsed: "0x0",
+  };
+  const logQuantities = {
+    blockNumber: "0x2a", blockTimestamp: "0x6553f100", logIndex: "0x0", transactionIndex: "0x0",
+  };
+  const blockQuantities = {
+    number: "0x2a", timestamp: "0x6553f100", baseFeePerGas: "0x1", blobGasUsed: "0x0",
+    difficulty: "0x0", excessBlobGas: "0x0", gasLimit: "0x1c9c380", gasUsed: "0xc350",
+    size: "0x1", totalDifficulty: "0x0",
+  };
+  function malformed(value: string): unknown[] {
+    return [[value], [[value]], { value }, { toString: value }, true, false, 0, 1,
+      BigInt(value).toString(), ` ${value}`, `${value} `, "", "0x", "0xgg", "-0x1", "1e0"];
+  }
+  const scenarios = [
+    { name: "direct success", status: "success", target: expected, terminal: { status: "confirmed", blockNumber: 42n } },
+    { name: "direct revert", status: "reverted", target: expected, terminal: { status: "failed", failureEvidence: "transaction" } },
+    { name: "AA target success", success: true, target: expectedUserOperation, terminal: { status: "confirmed", blockNumber: 42n } },
+    { name: "AA target failure", success: false, target: expectedUserOperation, terminal: { status: "failed", failureEvidence: "user_operation" } },
+  ] as const;
+  type NumericCase = { scenario: (typeof scenarios)[number]; name: string; location: "rpcChainId" | "rpcTransaction" | "rpcReceipt" | "rpcLog" | "rpcBlock"; field: string; quantity: string };
+  // Split the Cartesian matrix by field: every wire value and source ordering
+  // still runs, without charging thousands of AA verifications to one unit deadline.
+  const numericCases: NumericCase[] = [];
+  for (const scenario of scenarios) {
+    numericCases.push({ scenario, name: scenario.name, location: "rpcChainId", field: "chainId", quantity: "0xaa36a7" });
+    for (const [location, quantities] of [
+      ["rpcTransaction", transactionQuantities], ["rpcReceipt", receiptQuantities],
+      ...("status" in scenario && scenario.status === "reverted" ? [] : [["rpcLog", logQuantities]] as const),
+      ["rpcBlock", blockQuantities],
+    ] as const) {
+      for (const [field, quantity] of Object.entries(quantities)) {
+        numericCases.push({ scenario, name: scenario.name, location, field, quantity });
+      }
+    }
+  }
+
+  it.each(numericCases)("never corroborates malformed raw $location $field for $name in either source position", async ({ scenario, location, field, quantity }) => {
+    const base: Options = "status" in scenario ? { status: scenario.status } : {
+      logs: [beforeExecutionLog(), transferLog({ from: STRANGER }), otherEvent(),
+        ...(scenario.success ? [transferLog()] : []), userOperationEventLog({ success: scenario.success })],
+      rpcTransaction: { from: BUNDLER, to: ENTRY_POINT_V06, input: MULTI_OPS_INPUT },
+      rpcReceipt: { from: BUNDLER, to: ENTRY_POINT_V06 },
+    };
+    const honest = rawSignatureReader(base);
+    await expect(verifyTransfer([honest, rawSignatureReader(base)], scenario.target))
+      .resolves.toMatchObject(scenario.terminal);
+    const values = location === "rpcChainId" ? [...malformed(quantity), null, undefined]
+      : location === "rpcBlock" ? malformed(quantity)
+      : [...malformed(quantity), ...(field === "blockTimestamp" ? [] : [null])];
+    for (const value of values) {
+      const options: Options = location === "rpcChainId" ? { rpcChainId: value } : {
+        [location]: { ...(base[location] as Record<string, unknown> | undefined), [field]: value },
+      };
+      const bad = rawSignatureReader({ ...base, ...options });
+      for (const pair of [[honest, bad], [bad, honest]] as const) {
+        await expect(verifyTransfer(pair, scenario.target), `${location}.${field}`).resolves.toEqual({ status: "pending" });
+      }
+    }
+  });
+
+  it.each(scenarios)("does not discard contradictory authorization v for $name", async (scenario) => {
+    const base: Options = {
+      authorization: { r: "0x3", s: "0x4" },
+      ...("status" in scenario ? { status: scenario.status } : {
+        logs: [beforeExecutionLog(), transferLog({ from: STRANGER }), otherEvent(),
+          ...(scenario.success ? [transferLog()] : []), userOperationEventLog({ success: scenario.success })],
+        rpcTransaction: { from: BUNDLER, to: ENTRY_POINT_V06, input: MULTI_OPS_INPUT },
+        rpcReceipt: { from: BUNDLER, to: ENTRY_POINT_V06 },
+      }),
+    };
+    const honest = rawSignatureReader(base);
+    for (const v of ["0x0", "0x1b"]) {
+      const equivalent = rawSignatureReader({ ...base, rpcTransaction: { ...base.rpcTransaction, authorizationList: [{
+        address: STRANGER, chainId: "0xaa36a7", nonce: "0x7", r: "0x3", s: "0x4", yParity: "0x0", v,
+      }] } });
+      await expect(verifyTransfer([honest, equivalent], scenario.target)).resolves.toMatchObject(scenario.terminal);
+    }
+    for (const v of ["0x1", "0x1c", "0x2", "0x23"]) {
+      const contradictory = rawSignatureReader({ ...base, rpcTransaction: { ...base.rpcTransaction, authorizationList: [{
+        address: STRANGER, chainId: "0xaa36a7", nonce: "0x7", r: "0x3", s: "0x4", yParity: "0x0", v,
+      }] } });
+      for (const pair of [[honest, contradictory], [contradictory, honest]] as const) {
+        await expect(verifyTransfer(pair, scenario.target)).resolves.toEqual({ status: "pending" });
+      }
+    }
+  });
+
+  it.each(scenarios)("guards every raw authorization quantity for $name", async (scenario) => {
+    const base: Options = {
+      authorization: { r: "0x3", s: "0x4" },
+      ...("status" in scenario ? { status: scenario.status } : {
+        logs: [beforeExecutionLog(), transferLog({ from: STRANGER }), otherEvent(),
+          ...(scenario.success ? [transferLog()] : []), userOperationEventLog({ success: scenario.success })],
+        rpcTransaction: { from: BUNDLER, to: ENTRY_POINT_V06, input: MULTI_OPS_INPUT },
+        rpcReceipt: { from: BUNDLER, to: ENTRY_POINT_V06 },
+      }),
+    };
+    const honest = rawSignatureReader(base);
+    await expect(verifyTransfer([honest, rawSignatureReader(base)], scenario.target))
+      .resolves.toMatchObject(scenario.terminal);
+    for (const [field, quantity] of Object.entries({ chainId: "0xaa36a7", nonce: "0x7", yParity: "0x0", v: "0x0" })) {
+      for (const value of [...malformed(quantity), null]) {
+        const bad = rawSignatureReader({ ...base, rpcTransaction: { ...base.rpcTransaction, authorizationList: [{
+          address: STRANGER, chainId: "0xaa36a7", nonce: "0x7", r: "0x3", s: "0x4", yParity: "0x0", [field]: value,
+        }] } });
+        for (const pair of [[honest, bad], [bad, honest]] as const) {
+          await expect(verifyTransfer(pair, scenario.target), field).resolves.toEqual({ status: "pending" });
+        }
+      }
+    }
+  });
+
+  it.each(["safe", "0x2a", "0x32", "0x37", "byHash"])("guards the %s block path, including an independently fetched common checkpoint", async (tag) => {
+    const left: Options = { safe: { number: 50n, hash: OTHER_HASH } };
+    const right: Options = { safe: { number: 55n, hash: HASH } };
+    await expect(verifyTransfer([rawSignatureReader(left), rawSignatureReader(right)], expected))
+      .resolves.toEqual({ status: "confirmed", blockNumber: 42n });
+    for (const source of [0, 1]) {
+      // 0x32 is the left numbered safe head and the right common checkpoint;
+      // 0x37 is the right numbered safe head.
+      if (tag === "0x37" && source === 0) continue;
+      for (const [field, quantity] of Object.entries(blockQuantities)) {
+        for (const value of malformed(quantity)) {
+          const options = [left, right].map((base, index) => ({
+            ...base,
+            ...(index === source ? {
+              blockByHash: tag === "byHash",
+              rpcBlockAt: { tag: tag === "byHash" ? "0x2a" : tag, fields: { [field]: value } },
+            } : {}),
+          }));
+          await expect(verifyTransfer([rawSignatureReader(options[0]), rawSignatureReader(options[1])], expected), `${tag}.${field}.${source}`)
+            .resolves.toEqual({ status: "pending" });
+        }
+      }
+    }
+  });
+
+  it.each(["success", "reverted"] as const)("rejects malformed fields even when viem discards legacy fee/parity evidence for %s", async (status) => {
+    const base = { status, legacy: true };
+    for (const field of ["maxFeePerGas", "maxPriorityFeePerGas", "maxFeePerBlobGas", "yParity"]) {
+      for (const value of malformed("0x0")) {
+        const bad = rawSignatureReader({ ...base, rpcTransaction: { [field]: value } });
+        for (const pair of [[rawSignatureReader(base), bad], [bad, rawSignatureReader(base)]] as const) {
+          await expect(verifyTransfer(pair, expected), field).resolves.toEqual({ status: "pending" });
+        }
+      }
+    }
+  });
+
+  it("retains valid optional absences, null timestamps and equivalent padded quantities", async () => {
+    const sparse = rawSignatureReader({ omitV: true,
+      rpcTransaction: { gasPrice: undefined, blockTimestamp: null },
+      rpcReceipt: { blockTimestamp: null, type: undefined }, rpcLog: { blockTimestamp: null },
+      rpcBlock: { baseFeePerGas: null, totalDifficulty: null, blobGasUsed: null, excessBlobGas: null },
+    });
+    const padded = rawSignatureReader({
+      rpcTransaction: { type: "0x02", nonce: "0x00", value: "0x00", yParity: "0x00", gas: "0x0186A0" },
+      rpcReceipt: { type: "0x02", gasUsed: "0x0c350", cumulativeGasUsed: "0x0C350", transactionIndex: "0x00" },
+      rpcLog: { logIndex: "0x00", transactionIndex: "0x00" }, rpcBlock: { number: "0x02a" },
+    });
+    await expect(verifyTransfer([sparse, padded], expected)).resolves.toEqual({ status: "confirmed", blockNumber: 42n });
   });
 });

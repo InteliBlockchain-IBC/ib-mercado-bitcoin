@@ -25,7 +25,7 @@ export function runPreflight(env = process.env) {
     return false;
   }
   console.log("Preflight: configuração local válida, incluindo dois RPCs HTTPS de origens normalizadas distintas e chave correspondente à tesouraria.");
-  console.log("Sem rede: não autenticou serviços nem confirmou Sepolia, suporte safe, contrato, saldos ou permissões. Execute diagnose:sepolia antes de prosseguir.");
+  console.log('Sem rede: não autenticou serviços nem confirmou Sepolia, suporte safe, contrato, saldos ou permissões. Execute npm run poc:profile -- --profile "$PROFILE" -- diagnose com o MESMO caminho absoluto do perfil retido antes de prosseguir; não recapture de .env.');
   return true;
 }
 
