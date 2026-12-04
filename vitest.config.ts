@@ -11,6 +11,9 @@ export default defineConfig({
     exclude: [...configDefaults.exclude, "tests/integration/**"],
     environment: "node",
     pool: "forks",        // node:sqlite + process.env isolados por arquivo
+    // SQLite/CLI fixtures own native resources; keep file forks from starving each other.
+    // Promise.all concurrency inside each test remains unchanged.
+    maxWorkers: 1,
     restoreMocks: true,
     unstubEnvs: true,
     unstubGlobals: true,
