@@ -234,22 +234,34 @@ Em um perfil de usuário novo, prepare também o CRS público usado pelo SDK ZK 
 
 O certificado de reserva autentica a captura assinada, protege os dados públicos e prova a relação privada vinculada ao `expected` previamente confiado. Não prova solvência, reservas bancárias, passivos completos, liquidação on-chain, identidade econômica, honestidade do servidor antes de assinar ou auditoria formal.
 
-Verificação com rede (depois do teste no navegador):
+#### Alvo explícito de reconciliação
+
+Preflight/diagnóstico consultam a configuração Next atual; isso não identifica o SQLite, token ou RPC que um servidor já aberto reteve. A reconciliação **não carrega `.env` e não descobre o processo ativo**. Seu relatório vale somente para o alvo explícito fornecido.
+
+**Antes de iniciar o servidor**, preserve seu perfil de lançamento privado, com `MB_DATABASE_PATH` absoluto e os valores reais de lançamento já exportados. Capture os campos abaixo nesse mesmo perfil; não os reconstrua relendo um `.env` editado depois. O `ledgerId` é o emitido pelo binding com `npm run reservation:key`.
 
 ```bash
-npm run test:integration   # somente leitura por padrão; POC_INTEGRATION_WRITE=1 envia transações de teste
-NODE_ENV=development npm run reconcile:onchain  # para next dev; production para next start
+export POC_RECONCILE_DATABASE_PATH="$MB_DATABASE_PATH"
+export POC_RECONCILE_LEDGER_ID="<ledgerId do binding deste SQLite>"
+export POC_RECONCILE_RPC_URL="$ALCHEMY_RPC_URL"
+export POC_RECONCILE_TOKEN_ADDRESS="$MOCK_USDC_ADDRESS"
+# Opcional: export POC_RECONCILE_TREASURY_ADDRESS="$TREASURY_ADDRESS"
 ```
 
-Reconciliação exige `NODE_ENV` explícito, `WALLET_PROVIDER=privy`, SQLite já inicializado com binding `privy` e token não zero. Use diretório/modo do servidor: precedência Next seleciona RPC/token e `MB_DATABASE_PATH` (ou `data/bridge-sepolia.sqlite`, relativo ao diretório corrente). Binding ausente, outro modo, alvo ausente ou configuração inválida retornam 2, mesmo sem contas. Não exige chave privada, migra ou modifica o banco. Divergência: 1; confronto consistente: 0, sem provar liquidação/solvência ou autorizar ajustes de saldo.
-
-No PowerShell, para um servidor iniciado por `npm run dev`:
+PowerShell, no mesmo perfil privado de lançamento:
 
 ```powershell
-$env:NODE_ENV = "development"; npm.cmd run reconcile:onchain
+$env:POC_RECONCILE_DATABASE_PATH = $env:MB_DATABASE_PATH
+$env:POC_RECONCILE_LEDGER_ID = "<ledgerId do binding deste SQLite>"
+$env:POC_RECONCILE_RPC_URL = $env:ALCHEMY_RPC_URL
+$env:POC_RECONCILE_TOKEN_ADDRESS = $env:MOCK_USDC_ADDRESS
 ```
 
-Para `next start`, selecione `production` tanto aqui quanto no servidor.
+Depois, numa sessão que retém esse perfil original, execute `npm run reconcile:onchain` (`npm.cmd` no PowerShell). `NODE_ENV` e `WALLET_PROVIDER=privy` também devem ser os fornecidos no lançamento; para `next dev`, modo `development`; para `next start`, `production`. Não passe URL com chave em argumentos nem projete valores. Se não reteve o alvo do processo aberto, não presuma correspondência: reinicie com perfil preservado.
+
+Exige caminho absoluto e identidade correspondente em `reservation_issuer`, binding SQLite `privy`, token não zero e conta vinculada para comparar. Retornos: 0 confronto consistente **nesse alvo**, 1 divergência, 2 alvo/configuração inválida ou nenhuma conta comparável. Sem chave privada, alteração ou migração do SQLite. O identificador/token e fingerprint do RPC na saída identificam o alvo, não comprovam qual servidor está ativo, liquidação ou solvência; divergência transitória nunca autoriza ajuste de saldo.
+
+`npm run test:integration` continua somente leitura por padrão; `POC_INTEGRATION_WRITE=1` envia transações de teste e requer autorização separada.
 
 Para apresentar a PoC à equipe, siga o [roteiro de demonstração](roteiro-demo.md).
 

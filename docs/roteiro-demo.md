@@ -16,7 +16,7 @@ Endereço do Mock USDC (6 decimais): `0xbfc1B31e08B80383717FfB71Fc82a68c06Bb4f7d
 |---|---|---|
 | Configuração offline | `npm run preflight:poc` | Mesmo validador do runtime: segundo RPC explícito, dois HTTPS com origens normalizadas distintas e chave/endereço. Código 0, nenhum valor impresso; sem rede. |
 | Dois leitores, token, tesouraria e bundler | `npm run diagnose:sepolia` | Sepolia, `safe`, cabeça canônica por número e checkpoint comum nos **dois** RPCs, além de token/saldos/EntryPoint; código 0 e todas `PASS`. Somente leitura, não envia. |
-| Ledger × chain | `npm run reconcile:onchain`, mesmo diretório/modo Next e SQLite/token do servidor | Requer binding SQLite `privy` e token não zero; recusa alvo incompatível mesmo vazio, sem migrar. Somente leitura, código 0 sem divergência naquele instante; não prova liquidação nem autoriza ajustes. |
+| Ledger × chain | `npm run reconcile:onchain` com `POC_RECONCILE_*` retidos do perfil de startup | Somente alvo explícito: confere identidade/binding/token; sem contas é inconclusivo. Não carrega `.env` nem descobre o processo ativo. Código 0 não prova liquidação ou autoriza ajuste de saldo. |
 | ETH da tesouraria | linha de ETH do `diagnose:sepolia` | **≥ 0,02 ETH** (paga o gas de todo envio MB → wallet). |
 | mUSDC da tesouraria | linha de mUSDC do `diagnose:sepolia` | ≥ soma dos valores do sucesso MB → wallet (ex.: 25,00). Veja também a condição da falha MB → wallet (seção 4.2). |
 | Gas da smart account do usuário demo | linha *Gas: … ETH Sepolia* no card da wallet | **≥ 0,005 ETH** na **smart account** (não na EOA). A primeira UserOperation também implanta a conta e custa mais. |

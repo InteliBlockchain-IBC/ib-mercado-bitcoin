@@ -41,7 +41,7 @@ Confirmação e falha on-chain atribuída exigem concordância dos dois leitores
 
 Depois de preencher o ambiente, execute `npm run preflight:poc`: valida offline a mesma configuração do runtime, incluindo segundo RPC explícito, HTTPS, origens normalizadas distintas e chave correspondente à tesouraria. Não imprime valores nem consulta serviços. Em seguida, no ambiente Sepolia autorizado, execute `npm run diagnose:sepolia`: somente leitura, exige Sepolia e suporte `safe`/consulta canônica por número nos dois leitores, checkpoint comum, token, saldos da tesouraria e EntryPoint do bundler. Não envia transações nem autentica Privy; resultado positivo é uma observação daquele instante, não garantia de liquidação futura.
 
-Preflight, diagnóstico, reconciliação e servidor devem usar o mesmo modo Next e diretório: shell > `.env.<modo>.local` > `.env.local` > `.env.<modo>` > `.env` (`test` ignora `.env.local`). Preflight/diagnóstico sem `NODE_ENV` usam desenvolvimento; **reconciliação exige `NODE_ENV` explícito** (`development` para `next dev`, `production` para `next start`). Veja os [comandos POSIX/PowerShell](docs/reproduzir-localmente.md#ambiente-e-modo-dos-comandos).
+Preflight, diagnóstico e servidor usam o mesmo modo/diretório Next: shell > `.env.<modo>.local` > `.env.local` > `.env.<modo>` > `.env` (`test` ignora `.env.local`). A reconciliação **não relê `.env` nem descobre o processo ativo**: exige alvo explícito preservado do startup, com caminho absoluto, identidade do ledger, RPC e token. Veja os [comandos POSIX/PowerShell](docs/reproduzir-localmente.md#alvo-explícito-de-reconciliação).
 
 Na devolução AA, os dois leitores devem corroborar chain ID, bytecode e seis decimais do token fixado antes da assinatura. Essa proveniência privada persiste; atestações antigas baseadas só no primário exigem nova validação antes do claim, enquanto trabalho já corroborado pode retransmitir sem leituras redundantes durante indisponibilidade. Localizadores de bundle são extraídos da resposta bruta e persistidos sem depender da formatação de campos acessórios nem de confirmação RPC. Isso recupera dicas já capturadas, não histórico nunca descoberto. `submitted`/`unknown` mantêm reserva sem crédito até evidência comum `safe`. Recuperação cobre bloqueios novos e predecessores, inclusive token autenticado por uma versão anterior ainda parado na sentinela; ambiguidade e falha legada sem atribuição continuam manuais.
 
@@ -234,10 +234,10 @@ Com o ambiente da PoC Sepolia configurado, há ainda duas verificações com red
 
 ```sh
 npm run test:integration   # suíte contra a Sepolia; somente leitura por padrão (POC_INTEGRATION_WRITE=1 envia transações de teste)
-NODE_ENV=development npm run reconcile:onchain  # para next dev; use production para next start
+npm run reconcile:onchain  # exige POC_RECONCILE_* preservados no startup; não carrega .env
 ```
 
-A reconciliação seleciona SQLite/token no mesmo diretório e modo Next da aplicação. Exige banco já inicializado com binding `privy` e endereço de token não zero, mesmo sem contas; recusa outro modo ou binding ausente e nunca migra o arquivo. Código 0 é só comparação daquele alvo naquele instante: não prova finality, solvência ou liquidação e não autoriza ajustes manuais.
+A reconciliação compara somente o alvo de startup fornecido explicitamente. Confere a identidade do SQLite e seu binding `privy`, token não zero e pelo menos uma conta vinculada. Alvo ausente/incompatível ou nenhuma comparação retornam 2, sem migrar. Preserve o perfil de lançamento original; editar `.env` não redefine esse alvo nem o processo já aberto. Código 0 só descreve esse confronto, não prova servidor ativo, finality, solvência ou liquidação.
 
 ## Integração
 

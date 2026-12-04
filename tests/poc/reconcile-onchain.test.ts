@@ -5,11 +5,20 @@ import { spawn } from "node:child_process";
 import { pathToFileURL } from "node:url";
 import { DatabaseSync } from "node:sqlite";
 import { describe, it, expect } from "vitest";
+import { createServer } from "node:http";
+import { syntheticLedger } from "../helpers/synthetic-ledger.ts";
+import { PrivyWalletProvider } from "../../src/lib/wallet/privy-wallet-provider.ts";
+import type { Ledger } from "../../src/lib/domain/ledger.ts";
+import { GET } from "../../src/app/api/[...path]/route.ts";
 
 const cli = resolve("scripts/poc/reconcile-onchain.mjs");
-const token = `0x${"34".repeat(20)}`;
-const wallet = `0x${"56".repeat(20)}`;
+const token = `0x${"34".repeat(20)}` as const;
+const wallet = `0x${"56".repeat(20)}` as const;
 const rpc = "https://synthetic.invalid/private-rpc-secret";
+const otherToken = `0x${"78".repeat(20)}` as const;
+const otherRpc = "https://other-synthetic.invalid/other-private-secret";
+const ledgerId = "11111111-1111-4111-8111-111111111111";
+const otherLedgerId = "22222222-2222-4222-8222-222222222222";
 type CliResult = { status: number | null; stdout: string; stderr: string };
 function spawnCli(directory: string, env: NodeJS.ProcessEnv): Promise<CliResult> {
   const { promise, resolve: resolveResult, reject } = Promise.withResolvers<CliResult>();
@@ -24,12 +33,14 @@ function spawnCli(directory: string, env: NodeJS.ProcessEnv): Promise<CliResult>
   child.once("close", (status) => resolveResult({ status, stdout, stderr }));
   return promise;
 }
-function database(path: string, divergent: boolean, storedMode: string | null = "privy") {
+function database(path: string, divergent: boolean, storedMode: string | null = "privy", identity = ledgerId) {
   const db = new DatabaseSync(path);
   db.exec(`CREATE TABLE accounts (id TEXT, email TEXT, wallet_address TEXT, owner_address TEXT, wallet_cents INTEGER, wallet_reserved INTEGER, wallet_remainder INTEGER);
     CREATE TABLE transfers (account_id TEXT, direction TEXT, status TEXT, amount_cents INTEGER);
-    CREATE TABLE ledger_mode (id INTEGER PRIMARY KEY CHECK(id = 1), mode TEXT NOT NULL);`);
+    CREATE TABLE ledger_mode (id INTEGER PRIMARY KEY CHECK(id = 1), mode TEXT NOT NULL);
+    CREATE TABLE reservation_issuer (id INTEGER PRIMARY KEY, ledger_id TEXT NOT NULL, mode TEXT NOT NULL);`);
   if (storedMode !== null) db.prepare("INSERT INTO ledger_mode (id, mode) VALUES (1, ?)").run(storedMode);
+  db.prepare("INSERT INTO reservation_issuer VALUES (1, ?, 'privy')").run(identity);
   if (divergent) db.prepare("INSERT INTO accounts VALUES (?, ?, ?, ?, ?, ?, ?)").run("a", "private-person@example.test", wallet, wallet, 1, 0, 0);
   db.close();
 }
@@ -46,26 +57,29 @@ async function fixture(run: (directory: string, execute: (env?: Record<string, s
   mkdirSync(join(directory, "home"));
   mkdirSync(join(directory, "data"));
   database(join(directory, "data/bridge-sepolia.sqlite"), true);
-  database(join(directory, "wrong.sqlite"), false);
+  database(join(directory, "wrong.sqlite"), false, "privy", otherLedgerId);
   const preload = join(directory, "wire.mjs");
   writeFileSync(preload, `import fs from 'node:fs';
-  import {basename, dirname, resolve} from 'node:path';
+  import {basename} from 'node:path';
   import {syncBuiltinESMExports} from 'node:module';
   for (const method of ['existsSync', 'readFileSync', 'statSync']) {
     const original = fs[method];
     fs[method] = function(path, ...args) {
-      if (basename(String(path)).startsWith('.env') && dirname(resolve(String(path))) !== ${JSON.stringify(directory)}) throw new Error('Outside synthetic environment');
+      if (basename(String(path)).startsWith('.env')) throw new Error('Implicit environment loading forbidden');
       return original.call(this, path, ...args);
     };
   }
   syncBuiltinESMExports();
   globalThis.fetch = async (input, options) => {
     console.log('WIRE_RPC_REQUEST');
-    if (String(input) !== ${JSON.stringify(rpc)}) throw new Error('Unexpected RPC');
+    const allowedToken = String(input) === ${JSON.stringify(rpc)} ? ${JSON.stringify(token)}
+      : String(input) === ${JSON.stringify(otherRpc)} ? ${JSON.stringify(otherToken)} : null;
+    if (!allowedToken) throw new Error('Unexpected RPC');
+    console.log(String(input) === ${JSON.stringify(rpc)} ? 'WIRE_TARGET_A' : 'WIRE_TARGET_B');
     const request = JSON.parse(options.body);
     let result;
     if (request.method === 'eth_chainId') result = '0xaa36a7';
-    else if (request.method === 'eth_call' && request.params[0].to.toLowerCase() === ${JSON.stringify(token)} && request.params[0].data.toLowerCase() === '0x70a08231000000000000000000000000${wallet.slice(2)}') {
+    else if (request.method === 'eth_call' && request.params[0].to.toLowerCase() === allowedToken && request.params[0].data.toLowerCase() === '0x70a08231000000000000000000000000${wallet.slice(2)}') {
       result = '0x' + '0'.repeat(64);
       console.log('WIRE_BALANCE_OK');
     }
@@ -74,10 +88,14 @@ async function fixture(run: (directory: string, execute: (env?: Record<string, s
   };`);
   const execute = async (env: Record<string, string | undefined> = {}) => {
     const before = snapshot(directory);
-    const result = await spawnCli(directory, { PATH: process.env.PATH, HOME: join(directory, "home"), NODE_ENV: "development", ...env });
+    const result = await spawnCli(directory, {
+      PATH: process.env.PATH, HOME: join(directory, "home"), NODE_ENV: "development", WALLET_PROVIDER: "privy",
+      POC_RECONCILE_DATABASE_PATH: join(directory, "data/bridge-sepolia.sqlite"),
+      POC_RECONCILE_LEDGER_ID: ledgerId, POC_RECONCILE_RPC_URL: rpc, POC_RECONCILE_TOKEN_ADDRESS: token, ...env,
+    });
     expect(snapshot(directory)).toEqual(before);
     const output = result.stdout + result.stderr;
-    for (const secret of [rpc, "private-person", "synthetic-secret", "synthetic-stored-mode-secret", "wrong.sqlite", "missing.sqlite", "empty.sqlite"]) expect(output).not.toContain(secret);
+    for (const secret of [rpc, otherRpc, "private-person", "synthetic-secret", "synthetic-stored-mode-secret", "wrong.sqlite", "missing.sqlite", "empty.sqlite"]) expect(output).not.toContain(secret);
     return result;
   };
   try { await run(directory, execute); } finally { rmSync(directory, { recursive: true, force: true }); }
@@ -95,49 +113,51 @@ function expectRejected(result: CliResult) {
   expect(result.stdout).not.toContain("WIRE_BALANCE_OK");
 }
 const settings = `WALLET_PROVIDER=privy\r\nALCHEMY_RPC_URL="${rpc}"\r\nMOCK_USDC_ADDRESS=${token}\r\nUNUSED_SECRET=synthetic-secret\r\n`;
-describe("read-only reconciliation real CLI target selection", () => {
-  for (const mode of ["development", "production", "test"]) {
-    it(`uses ${mode} mode-local target instead of an empty wrong database`, () => fixture(async (directory, execute) => {
-      writeFileSync(join(directory, ".env"), settings + "MB_DATABASE_PATH=wrong.sqlite\r\n");
-      writeFileSync(join(directory, ".env.local"), "MB_DATABASE_PATH=wrong.sqlite\nALCHEMY_RPC_URL=https://wrong.invalid\n");
-      writeFileSync(join(directory, `.env.${mode}.local`), settings + 'MB_DATABASE_PATH="  data/bridge-sepolia.sqlite  "\r\n');
-      const result = await execute({ NODE_ENV: mode });
-      expectDivergence(result);
+describe("read-only reconciliation of an explicit startup target", () => {
+  it.each(["development", "production", "test"] as const)("uses the retained %s target without reading mutable environment files", mode => fixture(async (directory, execute) => {
+    writeFileSync(join(directory, ".env"), settings + "MB_DATABASE_PATH=wrong.sqlite\r\n");
+    writeFileSync(join(directory, `.env.${mode}.local`), settings.replace(rpc, otherRpc).replace(token, otherToken) + "MB_DATABASE_PATH=wrong.sqlite\r\n");
+    expectDivergence(await execute({ NODE_ENV: mode }));
+  }));
+  it("ignores later runtime selector overrides and preserves paths with spaces", () => fixture(async (directory, execute) => {
+    const path = join(directory, "startup database with spaces.sqlite");
+    database(path, true);
+    expectDivergence(await execute({
+      POC_RECONCILE_DATABASE_PATH: path, MB_DATABASE_PATH: join(directory, "wrong.sqlite"),
+      ALCHEMY_RPC_URL: otherRpc, MOCK_USDC_ADDRESS: otherToken,
     }));
-  }
-  it("uses the application's cwd-relative privy default without a private key", () => fixture(async (directory, execute) => {
-    writeFileSync(join(directory, ".env.development"), settings);
-    expectDivergence(await execute());
-  }));
-  it("honors shell DB, RPC and token over mode-local settings", () => fixture(async (directory, execute) => {
-    writeFileSync(join(directory, ".env.production.local"), settings.replace(rpc, "https://wrong.invalid").replace(token, wallet) + "MB_DATABASE_PATH=wrong.sqlite\n");
-    expectDivergence(await execute({ NODE_ENV: "production", MB_DATABASE_PATH: `  ${join(directory, "data/bridge-sepolia.sqlite")}  `, ALCHEMY_RPC_URL: ` ${rpc} `, MOCK_USDC_ADDRESS: ` ${token} ` }));
-  }));
-  it("test mode ignores .env.local and honors .env.test", () => fixture(async (directory, execute) => {
-    writeFileSync(join(directory, ".env.local"), settings + "MB_DATABASE_PATH=wrong.sqlite\n");
-    writeFileSync(join(directory, ".env.test"), settings);
-    expectDivergence(await execute({ NODE_ENV: "test" }));
   }));
   it.each([
-    { label: "missing DB", env: { MB_DATABASE_PATH: "missing.sqlite" } },
+    { label: "missing DB", env: { POC_RECONCILE_DATABASE_PATH: "" } },
+    { label: "relative DB", env: { POC_RECONCILE_DATABASE_PATH: "data/bridge-sepolia.sqlite" } },
+    { label: "missing identity", env: { POC_RECONCILE_LEDGER_ID: "" } },
+    { label: "wrong identity", env: { POC_RECONCILE_LEDGER_ID: otherLedgerId } },
+    { label: "invalid identity", env: { POC_RECONCILE_LEDGER_ID: "invalid" } },
     { label: "empty NODE_ENV", env: { NODE_ENV: "" } },
     { label: "invalid NODE_ENV", env: { NODE_ENV: "staging" } },
     { label: "simulated provider", env: { WALLET_PROVIDER: "simulated" } },
     { label: "missing provider", env: { WALLET_PROVIDER: "" } },
-    { label: "missing RPC", env: { ALCHEMY_RPC_URL: "" } },
-    { label: "missing token", env: { MOCK_USDC_ADDRESS: "" } },
-  ])("fails closed for $label", ({ env }) => fixture(async (directory, execute) => {
-    writeFileSync(join(directory, ".env.development.local"), settings);
-    expectRejected(await execute(env));
+    { label: "missing RPC", env: { POC_RECONCILE_RPC_URL: "" } },
+    { label: "insecure RPC", env: { POC_RECONCILE_RPC_URL: "http://synthetic.invalid" } },
+    { label: "missing token", env: { POC_RECONCILE_TOKEN_ADDRESS: "" } },
+    { label: "zero token", env: { POC_RECONCILE_TOKEN_ADDRESS: `0x${"0".repeat(40)}` } },
+  ])("fails closed for $label", ({ env }) => fixture(async (_directory, execute) => expectRejected(await execute(env))));
+  it("rejects an absent absolute database without creating it", () => fixture(async (directory, execute) => {
+    expectRejected(await execute({ POC_RECONCILE_DATABASE_PATH: join(directory, "missing.sqlite") }));
+    expect(readdirSync(directory)).not.toContain("missing.sqlite");
+  }));
+  it("does not infer a target from a valid current environment file", () => fixture(async (directory, execute) => {
+    writeFileSync(join(directory, ".env.development.local"), settings + "MB_DATABASE_PATH=wrong.sqlite\n");
+    expectRejected(await execute({
+      POC_RECONCILE_DATABASE_PATH: undefined, POC_RECONCILE_LEDGER_ID: undefined,
+      POC_RECONCILE_RPC_URL: undefined, POC_RECONCILE_TOKEN_ADDRESS: undefined,
+    }));
   }));
   it("fails closed when NODE_ENV is absent", () => fixture(async (directory) => {
-    writeFileSync(join(directory, ".env.development.local"), settings);
     const before = snapshot(directory);
-    const missingModeEnv = { HOME: join(directory, "home"), PATH: process.env.PATH, NODE_ENV: "test" as const };
-    Reflect.deleteProperty(missingModeEnv, "NODE_ENV");
-    const result = await spawnCli(directory, missingModeEnv);
-    expectRejected(result);
-    expect(result.stdout).toContain("NODE_ENV explícito obrigatório");
+    const env = { HOME: join(directory, "home"), PATH: process.env.PATH, NODE_ENV: "test" as const };
+    Reflect.deleteProperty(env, "NODE_ENV");
+    expectRejected(await spawnCli(directory, env));
     expect(snapshot(directory)).toEqual(before);
   }));
   it.each([
@@ -158,35 +178,96 @@ describe("read-only reconciliation real CLI target selection", () => {
       if (schema === "wrong-id") db.exec("CREATE TABLE ledger_mode (id INTEGER PRIMARY KEY, mode TEXT NOT NULL); INSERT INTO ledger_mode VALUES (2, 'privy')");
       db.close();
     }
-    writeFileSync(join(directory, ".env.development.local"), settings + "MB_DATABASE_PATH=empty.sqlite\n");
-    const result = await execute();
+    const result = await execute({ POC_RECONCILE_DATABASE_PATH: path });
     expectRejected(result);
     expect(result.stdout).toContain("ledger_mode");
   }));
-  it("rejects the zero token on an empty privy ledger without optional treasury", () => fixture(async (directory, execute) => {
-    writeFileSync(join(directory, ".env.development.local"), settings + "MB_DATABASE_PATH=wrong.sqlite\n");
-    const result = await execute({ MOCK_USDC_ADDRESS: `0x${"0".repeat(40)}` });
+  it("does not certify an empty target with zero account comparisons", () => fixture(async (directory, execute) => {
+    const result = await execute({
+      POC_RECONCILE_DATABASE_PATH: join(directory, "wrong.sqlite"), POC_RECONCILE_LEDGER_ID: otherLedgerId,
+    });
     expectRejected(result);
-    expect(result.stdout).toContain("MOCK_USDC_ADDRESS");
+    expect(result.stdout).toContain("Nenhuma conta");
   }));
-  it("can reconcile an empty ledger genuinely bound to privy without optional treasury", () => fixture(async (directory, execute) => {
-    writeFileSync(join(directory, ".env.development.local"), settings + "MB_DATABASE_PATH=wrong.sqlite\n");
-    const result = await execute();
-    expect(result.status).toBe(0);
-    expect(result.stdout).toContain("WIRE_RPC_REQUEST");
-    expect(result.stdout).not.toContain("WIRE_BALANCE_OK");
-    expect(result.stdout).toContain("saldos da tesouraria não consultados");
-    expect(result.stdout).toContain("Contas com smart account vinculada (0)");
-    expect(result.stdout).toContain("Ledger e Sepolia conciliados");
-  }));
-  it("can report a genuine match without changing the SQLite", () => fixture(async (directory, execute) => {
-    writeFileSync(join(directory, ".env.development.local"), settings);
+  it("can report a genuine scoped match without changing SQLite", () => fixture(async (directory, execute) => {
     const db = new DatabaseSync(join(directory, "data/bridge-sepolia.sqlite"));
     db.exec("UPDATE accounts SET wallet_cents = 0");
     db.close();
     const result = await execute();
     expect(result.status).toBe(0);
     expect(result.stdout).toContain("WIRE_BALANCE_OK");
-    expect(result.stdout).toContain("Ledger e Sepolia conciliados");
+    expect(result.stdout).toContain("alvo explícito fornecido");
+    expect(result.stdout).toContain(ledgerId);
+  }));
+  it("keeps a live app on A while changed files point at empty B; only explicit startup A is reconciled", () => fixture(async (directory, execute) => {
+    const pathA = join(directory, "live A.sqlite");
+    const provider = new PrivyWalletProvider({
+      token, treasury: { address: otherToken, prepareTransfer: async () => { throw new Error("No treasury send in this test"); } },
+      publicClient: {} as never, confirmationClient: {} as never,
+      userOperations: { getUserOperationReceipt: async () => null }, validateTokenContract: async () => {},
+    });
+    const live = syntheticLedger(pathA, provider, { privyAppId: "synthetic-app" });
+    try {
+      live.db.exec("PRAGMA journal_mode=DELETE");
+      const now = Date.now();
+      live.requestCode("live-startup@example.test", now);
+      const session = live.login("live-startup@example.test", "123456", now).token;
+      const account = live.accountForSession(session, now)!;
+      live.linkWallet(account, wallet, `0x${"90".repeat(20)}`);
+      live.db.prepare("UPDATE accounts SET wallet_cents=1,custodial_cents=999999 WHERE id=?").run(account);
+      await live.transfer(account, { direction: "wallet_to_mb", amount: "0.01" }, "live-startup", now);
+      const startupIdentity = String(live.db.prepare("SELECT ledger_id FROM reservation_issuer WHERE id=1").get()!.ledger_id);
+      const startup = {
+        POC_RECONCILE_DATABASE_PATH: pathA, POC_RECONCILE_LEDGER_ID: startupIdentity,
+        POC_RECONCILE_RPC_URL: rpc, POC_RECONCILE_TOKEN_ADDRESS: token,
+      };
+      const globals = globalThis as typeof globalThis & { mbBridgeLedger?: Ledger };
+      const previous = globals.mbBridgeLedger;
+      globals.mbBridgeLedger = live;
+      const server = createServer(async (request, response) => {
+        try {
+          const result = await GET(new Request(`http://127.0.0.1${request.url}`, { headers: { cookie: request.headers.cookie ?? "" } }));
+          response.writeHead(result.status, Object.fromEntries(result.headers));
+          response.end(await result.text());
+        } catch { response.writeHead(500); response.end(); }
+      });
+      try {
+        const listening = Promise.withResolvers<void>();
+        server.once("error", listening.reject);
+        server.listen(0, "127.0.0.1", listening.resolve);
+        await listening.promise;
+        const address = server.address();
+        if (!address || typeof address === "string") throw new Error("Missing test listener");
+        const state = async () => {
+          const response = await fetch(`http://127.0.0.1:${address.port}/api/state`, { headers: { cookie: `mb_demo_session=${session}` } });
+          expect(response.status).toBe(200);
+          return response.json();
+        };
+        const before = await state();
+        expect(before.balances.walletReserved).toBe("0.01");
+        expect(before.transactions[0].signatureRequest.token.toLowerCase()).toBe(token);
+        writeFileSync(join(directory, ".env.development.local"), settings.replace(rpc, otherRpc).replace(token, otherToken)
+          + `MB_DATABASE_PATH=${join(directory, "wrong.sqlite")}\r\n`);
+        expect((await state()).transactions[0].signatureRequest.token.toLowerCase()).toBe(token);
+        expectRejected(await execute({
+          POC_RECONCILE_DATABASE_PATH: undefined, POC_RECONCILE_LEDGER_ID: undefined,
+          POC_RECONCILE_RPC_URL: undefined, POC_RECONCILE_TOKEN_ADDRESS: undefined,
+        }));
+        const result = await execute(startup);
+        expectDivergence(result);
+        expect(result.stdout).toContain(startupIdentity);
+        expect(result.stdout).toContain("WIRE_TARGET_A");
+        expect(result.stdout).not.toContain("WIRE_TARGET_B");
+        expect((await state()).balances.walletReserved).toBe("0.01");
+      } finally {
+        server.closeAllConnections();
+        const closed = Promise.withResolvers<void>();
+        server.close(error => error ? closed.reject(error) : closed.resolve());
+        await closed.promise;
+        globals.mbBridgeLedger = previous;
+      }
+    } finally {
+      live.close();
+    }
   }));
 });
