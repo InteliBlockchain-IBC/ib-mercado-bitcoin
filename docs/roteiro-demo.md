@@ -14,9 +14,9 @@ Endereço do Mock USDC (6 decimais): `0xbfc1B31e08B80383717FfB71Fc82a68c06Bb4f7d
 
 | Item | Como conferir | Esperado |
 |---|---|---|
-| Configuração offline | `npm run preflight:poc` | Mesmo validador do runtime: segundo RPC explícito, dois HTTPS com origens normalizadas distintas e chave/endereço. Código 0, nenhum valor impresso; sem rede. |
-| Dois leitores, token, tesouraria e bundler | `npm run diagnose:sepolia` | Sepolia, `safe`, cabeça canônica por número e checkpoint comum nos **dois** RPCs, além de token/saldos/EntryPoint; código 0 e todas `PASS`. Somente leitura, não envia. |
-| Ledger × chain | `npm run reconcile:onchain` com `POC_RECONCILE_*` retidos do perfil de startup | Somente alvo explícito: confere identidade/binding/token; sem contas é inconclusivo. Não carrega `.env` nem descobre o processo ativo. Código 0 não prova liquidação ou autoriza ajuste de saldo. |
+| Configuração offline | `npm run poc:profile -- --profile "$PROFILE" -- preflight` | Mesmo validador do runtime; código 0, nenhum valor impresso; sem rede. |
+| Dois leitores, token, tesouraria e bundler | `npm run poc:profile -- --profile "$PROFILE" -- diagnose` | Sepolia, `safe`, checkpoint comum nos dois RPCs, token/saldos/EntryPoint; código 0 e todas `PASS`. Somente leitura. |
+| Ledger × chain | `npm run reconcile:onchain -- --profile "$PROFILE"` | Mesmo perfil retido do startup. Código 2 se não houver atribuição segura ao token único, histórico misto/indeterminado ou nenhuma conta; 1 divergência; 0 igualdade nesse alvo, não liquidação ou solvência. |
 | ETH da tesouraria | linha de ETH do `diagnose:sepolia` | **≥ 0,02 ETH** (paga o gas de todo envio MB → wallet). |
 | mUSDC da tesouraria | linha de mUSDC do `diagnose:sepolia` | ≥ soma dos valores do sucesso MB → wallet (ex.: 25,00). Veja também a condição da falha MB → wallet (seção 4.2). |
 | Gas da smart account do usuário demo | linha *Gas: … ETH Sepolia* no card da wallet | **≥ 0,005 ETH** na **smart account** (não na EOA). A primeira UserOperation também implanta a conta e custa mais. |
@@ -29,15 +29,15 @@ Endereço do Mock USDC (6 decimais): `0xbfc1B31e08B80383717FfB71Fc82a68c06Bb4f7d
 
 Esses checks observam readiness naquele instante, não garantem liquidação futura nem autenticam Privy. Alias da mesma origem (case, ponto final DNS, porta 443, credenciais/caminho) não contam como segundo leitor. Não prossiga com falha no diagnóstico; escolha fontes com `safe` e consulta canônica por número.
 
-Use o mesmo modo Next nos checks e no app: em PowerShell, `$env:NODE_ENV = "development"` antes de `npm.cmd run preflight:poc`, `npm.cmd run diagnose:sepolia` e `npm.cmd run dev`; produção usa `"production"` também no build/start. Shell vence `.env.<modo>.local`, `.env.local`, `.env.<modo>` e `.env`, nessa ordem (`test` ignora `.env.local`). Veja [o guia](reproduzir-localmente.md#ambiente-e-modo-dos-comandos). Em perfil novo, prepare previamente o CRS público do SDK ZK; não improvise copiando material privado.
+Retenha `$PROFILE` como caminho absoluto do JSON privado de startup descrito [no guia](reproduzir-localmente.md#ambiente-e-modo-dos-comandos), fora do repositório. Todos os checks, lançamento e reinícios abaixo usam esse MESMO arquivo, sem recapturar `.env`. No PowerShell use `npm.cmd`; perfil `development` para `dev`, `production` para `build`/`start`. O wrapper fixa modo, SQLite, ambos RPCs, token e tesouraria antes do Next. Prepare previamente o CRS público do SDK ZK; não improvise copiando material privado.
 
 Faça o ensaio com o **mesmo e-mail demo e o mesmo usuário Privy** da apresentação: assim a smart account já está implantada e financiada, e o login Privy por código de e-mail não vira surpresa.
 
 ### 15 minutos antes (T-15 min)
 
-1. Rode de novo `npm run diagnose:sepolia` (todas `PASS`) e `npm run reconcile:onchain` (OK).
+1. Rode de novo `npm run poc:profile -- --profile "$PROFILE" -- diagnose` (todas `PASS`) e `npm run reconcile:onchain -- --profile "$PROFILE"`; interprete a saída, sem anunciar igualdade se for inconclusiva.
 2. Confirme que não há operações pendentes na aba *Atividade* (filtro *Aguardando assinatura* / *Enviadas* vazio).
-3. Inicie o servidor num terminal **PowerShell** dedicado: `npm run dev`. Deixe esse terminal visível ao lado do navegador: ele será interrompido na seção 5.
+3. Inicie o servidor num terminal **PowerShell** dedicado: `npm.cmd run poc:profile -- --profile "$PROFILE" -- dev`. Deixe esse terminal visível ao lado do navegador: ele será interrompido na seção 5.
 4. Navegador: use um **perfil limpo** (ou janela anônima) só para a demo, com pop-ups liberados para `127.0.0.1`. Faça login demo e conecte a wallet Privy antes de começar. Se usar janela anônima, a sessão Privy e os hashes pendentes guardados no navegador somem ao fechar a janela; não feche no meio de uma transferência *wallet → MB*.
 5. Abra **duas abas** do app com a mesma sessão (para mostrar a sincronização ao vivo) e uma terceira aba com o token no Etherscan.
 6. Feche notificações, gerenciadores de senha e qualquer aba com `.env` ou painéis com chaves.
@@ -165,10 +165,10 @@ Um prazo curto de `POC_OBSERVATION_TIMEOUT_MS` pode tornar visível `unknown` na
 4. Reiniciar já com o timeout curto de assinatura para a seção 4.1:
 
    ```powershell
-   $env:POC_SIGNATURE_TIMEOUT_MS = "60000"; npm run dev
+   $env:POC_SIGNATURE_TIMEOUT_MS = "60000"; npm.cmd run poc:profile -- --profile "$PROFILE" -- dev
    ```
 
-   (Git Bash: `POC_SIGNATURE_TIMEOUT_MS=60000 npm run dev`.)
+   (POSIX: `POC_SIGNATURE_TIMEOUT_MS=60000 npm run poc:profile -- --profile "$PROFILE" -- dev`.) Em produção, repita `start` com o mesmo perfil `production` usado no build.
 5. A aba reconecta por SSE/polling. O worker retoma a fase persistida elegível (assinatura/pré-envio/observação), preservando clocks e proveniência. Se a interrupção ocorreu durante preparação durável sem bytes/hash, o prazo de observação pode falhar/estornar esse pré-envio; fila assinada não é esse caso. Após possível envio, só liquida com evidência dual finalizada, sem prazo garantido. Não ajuste saldos manualmente por divergência transitória de `reconcile:onchain`.
 
 **Dizer (por que funciona):**
@@ -184,7 +184,7 @@ Ao final da demo, feche esse terminal ou rode `Remove-Item Env:POC_SIGNATURE_TIM
 
 ## 6. Encerramento
 
-- Rode `npm run reconcile:onchain` somente no ambiente de teste autorizado e interprete o resultado; não anuncie igualdade se o comando indicar divergência.
+- Rode `npm run reconcile:onchain -- --profile "$PROFILE"` somente no ambiente de teste autorizado e interprete o resultado; não anuncie igualdade se houver divergência ou saída inconclusiva (2).
 - Recapitule os cenários efetivamente observados, a reserva mantida enquanto inconclusiva e a ausência de crédito duplicado.
 - Citar as limitações (abaixo) e o que falta no [roadmap](roadmap-poc-sepolia.md).
 

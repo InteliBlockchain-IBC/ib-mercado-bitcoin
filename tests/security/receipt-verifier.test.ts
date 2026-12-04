@@ -736,6 +736,71 @@ describe("verifyTransfer: complete canonical handleOps attribution", () => {
   });
 });
 
+describe("verifyTransfer: raw receipt status through the real viem RPC formatter", () => {
+  // JSON arrays can alias receiptStatuses keys through property-key coercion.
+  // Keep these inputs raw, independent of the production normalization.
+  const malformedStatuses: readonly unknown[] = [
+    ["0x0"], ["0x1"], [["0x0"]], [["0x1"]], [], ["0x0", "0x1"],
+    { status: "0x1" }, { toString: "0x1" },
+    0, 1, false, true, null, undefined,
+    "", "0x2", "0x00", "0x01", "success", "reverted", "unknown", "toString", "__proto__",
+  ];
+
+  it.each(["success", "reverted"] as const)(
+    "requires a supported raw string from both sources for direct %s",
+    async (status) => {
+      const terminal = status === "success"
+        ? { status: "confirmed", blockNumber: 42n }
+        : { status: "failed", failureEvidence: "transaction" };
+      const honest = rawSignatureReader({ status });
+      await expect(verifyTransfer([
+        honest, rawSignatureReader({ status, safe: { number: 41n, hash: OTHER_HASH } }),
+      ], expected)).resolves.toEqual({ status: "pending" });
+      await expect(verifyTransfer([honest, rawSignatureReader({ status })], expected))
+        .resolves.toMatchObject(terminal);
+
+      for (const rawStatus of malformedStatuses) {
+        const malformed = rawSignatureReader({ status, rpcReceipt: { status: rawStatus } });
+        for (const pair of [[honest, malformed], [malformed, honest]] as const) {
+          await expect(verifyTransfer(pair, expected)).resolves.toEqual({ status: "pending" });
+        }
+      }
+    },
+  );
+
+  it.each([true, false])(
+    "does not settle a successful outer multi-op bundle with target success=%s using malformed raw status",
+    async (success) => {
+      const options = {
+        // Literal hash vectors above identify both operations independently.
+        logs: [
+          beforeExecutionLog(), transferLog({ from: STRANGER }), otherEvent(),
+          ...(success ? [transferLog()] : []), userOperationEventLog({ success }),
+        ],
+        rpcTransaction: { from: BUNDLER, to: ENTRY_POINT_V06, input: MULTI_OPS_INPUT },
+        rpcReceipt: { from: BUNDLER, to: ENTRY_POINT_V06 },
+      };
+      const honest = rawSignatureReader(options);
+      await expect(verifyTransfer([
+        honest, rawSignatureReader({ ...options, safe: { number: 41n, hash: OTHER_HASH } }),
+      ], expectedUserOperation)).resolves.toEqual({ status: "pending" });
+      await expect(verifyTransfer([honest, rawSignatureReader(options)], expectedUserOperation))
+        .resolves.toMatchObject(success
+          ? { status: "confirmed", blockNumber: 42n }
+          : { status: "failed", failureEvidence: "user_operation" });
+
+      for (const rawStatus of malformedStatuses) {
+        const malformed = rawSignatureReader({
+          ...options, rpcReceipt: { ...options.rpcReceipt, status: rawStatus },
+        });
+        for (const pair of [[honest, malformed], [malformed, honest]] as const) {
+          await expect(verifyTransfer(pair, expectedUserOperation)).resolves.toEqual({ status: "pending" });
+        }
+      }
+    },
+  );
+});
+
 describe("verifyTransfer: signature quantities through the real viem RPC formatters", () => {
   const paddedR = `0x${"0".repeat(63)}1` as const;
   const paddedS = `0x${"0".repeat(63)}a` as const;

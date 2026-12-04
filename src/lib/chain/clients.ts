@@ -145,10 +145,17 @@ export function createConfirmationClient(rpcUrl: string, transport: Transport = 
           },
         }),
         transactionReceipt: defineTransactionReceipt({
-          format: (raw: Omit<RpcTransactionReceipt, "type"> & { type?: string | null }) => ({
-            to: raw.to,
-            type: normalizeRpcTransactionType(raw.type),
-          }),
+          format(raw: Omit<RpcTransactionReceipt, "type" | "status"> & { type?: string | null; status?: unknown }) {
+            // viem indexes receiptStatuses with the raw value, coercing arrays
+            // into valid keys. Only its supported wire strings may be evidence.
+            if (raw.status !== "0x0" && raw.status !== "0x1") {
+              throw new Error("Status de recibo RPC inválido.");
+            }
+            return {
+              to: raw.to,
+              type: normalizeRpcTransactionType(raw.type),
+            };
+          },
         }),
       },
     },

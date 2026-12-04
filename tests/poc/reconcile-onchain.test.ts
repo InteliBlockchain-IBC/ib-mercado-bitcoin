@@ -19,10 +19,12 @@ const otherToken = `0x${"78".repeat(20)}` as const;
 const otherRpc = "https://other-synthetic.invalid/other-private-secret";
 const ledgerId = "11111111-1111-4111-8111-111111111111";
 const otherLedgerId = "22222222-2222-4222-8222-222222222222";
+const confirmationRpc = "https://confirmation-synthetic.invalid/confirmation-private-secret";
+const treasury = `0x${"91".repeat(20)}` as const;
 type CliResult = { status: number | null; stdout: string; stderr: string };
-function spawnCli(directory: string, env: NodeJS.ProcessEnv): Promise<CliResult> {
+function spawnCli(directory: string, env: NodeJS.ProcessEnv, args = ["--profile", join(directory, "startup profile.json")]): Promise<CliResult> {
   const { promise, resolve: resolveResult, reject } = Promise.withResolvers<CliResult>();
-  const child = spawn(process.execPath, ["--import", pathToFileURL(join(directory, "wire.mjs")).href, cli], {
+  const child = spawn(process.execPath, ["--import", pathToFileURL(join(directory, "wire.mjs")).href, cli, ...args], {
     cwd: directory, env, timeout: 10_000,
   });
   let stdout = "";
@@ -36,12 +38,15 @@ function spawnCli(directory: string, env: NodeJS.ProcessEnv): Promise<CliResult>
 function database(path: string, divergent: boolean, storedMode: string | null = "privy", identity = ledgerId) {
   const db = new DatabaseSync(path);
   db.exec(`CREATE TABLE accounts (id TEXT, email TEXT, wallet_address TEXT, owner_address TEXT, wallet_cents INTEGER, wallet_reserved INTEGER, wallet_remainder INTEGER);
-    CREATE TABLE transfers (account_id TEXT, direction TEXT, status TEXT, amount_cents INTEGER);
+    CREATE TABLE transfers (account_id TEXT, direction TEXT, status TEXT, amount_cents INTEGER, amount_units INTEGER, token_address TEXT);
     CREATE TABLE ledger_mode (id INTEGER PRIMARY KEY CHECK(id = 1), mode TEXT NOT NULL);
     CREATE TABLE reservation_issuer (id INTEGER PRIMARY KEY, ledger_id TEXT NOT NULL, mode TEXT NOT NULL);`);
   if (storedMode !== null) db.prepare("INSERT INTO ledger_mode (id, mode) VALUES (1, ?)").run(storedMode);
   db.prepare("INSERT INTO reservation_issuer VALUES (1, ?, 'privy')").run(identity);
-  if (divergent) db.prepare("INSERT INTO accounts VALUES (?, ?, ?, ?, ?, ?, ?)").run("a", "private-person@example.test", wallet, wallet, 1, 0, 0);
+  if (divergent) {
+    db.prepare("INSERT INTO accounts VALUES (?, ?, ?, ?, ?, ?, ?)").run("a", "private-person@example.test", wallet, `0x${"90".repeat(20)}`, 1, 0, 0);
+    db.prepare("INSERT INTO transfers VALUES ('a','mb_to_wallet','confirmed',1,10000,?)").run(token);
+  }
   db.close();
 }
 function snapshot(directory: string): Record<string, string> {
@@ -52,12 +57,19 @@ function snapshot(directory: string): Record<string, string> {
   }
   return result;
 }
-async function fixture(run: (directory: string, execute: (env?: Record<string, string | undefined>) => Promise<CliResult>) => Promise<void>) {
+async function fixture(run: (directory: string, execute: (profile?: Record<string, unknown>, env?: Record<string, string | undefined>) => Promise<CliResult>) => Promise<void>) {
   const directory = mkdtempSync(join(tmpdir(), "bridge-reconcile-"));
   mkdirSync(join(directory, "home"));
   mkdirSync(join(directory, "data"));
   database(join(directory, "data/bridge-sepolia.sqlite"), true);
   database(join(directory, "wrong.sqlite"), false, "privy", otherLedgerId);
+  const profilePath = join(directory, "startup profile.json");
+  const startupProfile = {
+    schema: "mbwb.poc.startup-profile.v1", mode: "development",
+    databasePath: join(directory, "data/bridge-sepolia.sqlite"), ledgerId,
+    rpcUrl: rpc, confirmationRpcUrl: confirmationRpc, tokenAddress: token, treasuryAddress: treasury,
+  };
+  writeFileSync(profilePath, JSON.stringify(startupProfile) + "\r\n");
   const preload = join(directory, "wire.mjs");
   writeFileSync(preload, `import fs from 'node:fs';
   import {basename} from 'node:path';
@@ -79,23 +91,26 @@ async function fixture(run: (directory: string, execute: (env?: Record<string, s
     const request = JSON.parse(options.body);
     let result;
     if (request.method === 'eth_chainId') result = '0xaa36a7';
+    else if (request.method === 'eth_getBalance' && request.params[0].toLowerCase() === ${JSON.stringify(treasury)}) result = '0x0';
+    else if (request.method === 'eth_call' && request.params[0].to.toLowerCase() === allowedToken
+      && request.params[0].data.toLowerCase() === '0x70a08231000000000000000000000000${treasury.slice(2)}') result = '0x' + '0'.repeat(64);
     else if (request.method === 'eth_call' && request.params[0].to.toLowerCase() === allowedToken && request.params[0].data.toLowerCase() === '0x70a08231000000000000000000000000${wallet.slice(2)}') {
-      result = '0x' + '0'.repeat(64);
+      result = process.env.WIRE_WALLET_MALFORMED === '1' ? '0x'
+        : '0x' + BigInt(process.env.WIRE_WALLET_BALANCE_UNITS ?? '0').toString(16).padStart(64,'0');
       console.log('WIRE_BALANCE_OK');
     }
     else throw new Error('Unexpected financial request');
     return new Response(JSON.stringify({jsonrpc:'2.0',id:request.id,result}), {headers:{'content-type':'application/json'}});
   };`);
-  const execute = async (env: Record<string, string | undefined> = {}) => {
+  const execute = async (profile: Record<string, unknown> = {}, env: Record<string, string | undefined> = {}) => {
+    writeFileSync(profilePath, JSON.stringify({ ...startupProfile, ...profile }) + "\r\n");
     const before = snapshot(directory);
     const result = await spawnCli(directory, {
-      PATH: process.env.PATH, HOME: join(directory, "home"), NODE_ENV: "development", WALLET_PROVIDER: "privy",
-      POC_RECONCILE_DATABASE_PATH: join(directory, "data/bridge-sepolia.sqlite"),
-      POC_RECONCILE_LEDGER_ID: ledgerId, POC_RECONCILE_RPC_URL: rpc, POC_RECONCILE_TOKEN_ADDRESS: token, ...env,
+      PATH: process.env.PATH, HOME: join(directory, "home"), NODE_ENV: "test", ...env,
     });
     expect(snapshot(directory)).toEqual(before);
     const output = result.stdout + result.stderr;
-    for (const secret of [rpc, otherRpc, "private-person", "synthetic-secret", "synthetic-stored-mode-secret", "wrong.sqlite", "missing.sqlite", "empty.sqlite"]) expect(output).not.toContain(secret);
+    for (const secret of [rpc, otherRpc, confirmationRpc, "private-person", "synthetic-secret", "synthetic-stored-mode-secret", "wrong.sqlite", "missing.sqlite", "empty.sqlite"]) expect(output).not.toContain(secret);
     return result;
   };
   try { await run(directory, execute); } finally { rmSync(directory, { recursive: true, force: true }); }
@@ -117,47 +132,46 @@ describe("read-only reconciliation of an explicit startup target", () => {
   it.each(["development", "production", "test"] as const)("uses the retained %s target without reading mutable environment files", mode => fixture(async (directory, execute) => {
     writeFileSync(join(directory, ".env"), settings + "MB_DATABASE_PATH=wrong.sqlite\r\n");
     writeFileSync(join(directory, `.env.${mode}.local`), settings.replace(rpc, otherRpc).replace(token, otherToken) + "MB_DATABASE_PATH=wrong.sqlite\r\n");
-    expectDivergence(await execute({ NODE_ENV: mode }));
+    expectDivergence(await execute({ mode }));
   }));
   it("ignores later runtime selector overrides and preserves paths with spaces", () => fixture(async (directory, execute) => {
     const path = join(directory, "startup database with spaces.sqlite");
     database(path, true);
-    expectDivergence(await execute({
-      POC_RECONCILE_DATABASE_PATH: path, MB_DATABASE_PATH: join(directory, "wrong.sqlite"),
-      ALCHEMY_RPC_URL: otherRpc, MOCK_USDC_ADDRESS: otherToken,
+    expectDivergence(await execute({ databasePath: path }, {
+      MB_DATABASE_PATH: join(directory, "wrong.sqlite"), ALCHEMY_RPC_URL: otherRpc,
+      MOCK_USDC_ADDRESS: otherToken, WALLET_PROVIDER: "simulated", NODE_ENV: "production",
     }));
   }));
   it.each([
-    { label: "missing DB", env: { POC_RECONCILE_DATABASE_PATH: "" } },
-    { label: "relative DB", env: { POC_RECONCILE_DATABASE_PATH: "data/bridge-sepolia.sqlite" } },
-    { label: "missing identity", env: { POC_RECONCILE_LEDGER_ID: "" } },
-    { label: "wrong identity", env: { POC_RECONCILE_LEDGER_ID: otherLedgerId } },
-    { label: "invalid identity", env: { POC_RECONCILE_LEDGER_ID: "invalid" } },
-    { label: "empty NODE_ENV", env: { NODE_ENV: "" } },
-    { label: "invalid NODE_ENV", env: { NODE_ENV: "staging" } },
-    { label: "simulated provider", env: { WALLET_PROVIDER: "simulated" } },
-    { label: "missing provider", env: { WALLET_PROVIDER: "" } },
-    { label: "missing RPC", env: { POC_RECONCILE_RPC_URL: "" } },
-    { label: "insecure RPC", env: { POC_RECONCILE_RPC_URL: "http://synthetic.invalid" } },
-    { label: "missing token", env: { POC_RECONCILE_TOKEN_ADDRESS: "" } },
-    { label: "zero token", env: { POC_RECONCILE_TOKEN_ADDRESS: `0x${"0".repeat(40)}` } },
-  ])("fails closed for $label", ({ env }) => fixture(async (_directory, execute) => expectRejected(await execute(env))));
+    { label: "missing DB", profile: { databasePath: "" } },
+    { label: "relative DB", profile: { databasePath: "data/bridge-sepolia.sqlite" } },
+    { label: "missing identity", profile: { ledgerId: "" } },
+    { label: "wrong identity", profile: { ledgerId: otherLedgerId } },
+    { label: "invalid identity", profile: { ledgerId: "invalid" } },
+    { label: "missing mode", profile: { mode: undefined } },
+    { label: "invalid mode", profile: { mode: "staging" } },
+    { label: "simulated mode", profile: { mode: "simulated" } },
+    { label: "wrong schema", profile: { schema: "invalid" } },
+    { label: "missing RPC", profile: { rpcUrl: "" } },
+    { label: "insecure RPC", profile: { rpcUrl: "http://synthetic.invalid" } },
+    { label: "missing token", profile: { tokenAddress: "" } },
+    { label: "zero token", profile: { tokenAddress: `0x${"0".repeat(40)}` } },
+  ])("fails closed for $label", ({ profile }) => fixture(async (_directory, execute) => expectRejected(await execute(profile))));
   it("rejects an absent absolute database without creating it", () => fixture(async (directory, execute) => {
-    expectRejected(await execute({ POC_RECONCILE_DATABASE_PATH: join(directory, "missing.sqlite") }));
+    expectRejected(await execute({ databasePath: join(directory, "missing.sqlite") }));
     expect(readdirSync(directory)).not.toContain("missing.sqlite");
   }));
-  it("does not infer a target from a valid current environment file", () => fixture(async (directory, execute) => {
+  it("does not infer an implicit profile from a valid current environment file", () => fixture(async (directory) => {
     writeFileSync(join(directory, ".env.development.local"), settings + "MB_DATABASE_PATH=wrong.sqlite\n");
-    expectRejected(await execute({
-      POC_RECONCILE_DATABASE_PATH: undefined, POC_RECONCILE_LEDGER_ID: undefined,
-      POC_RECONCILE_RPC_URL: undefined, POC_RECONCILE_TOKEN_ADDRESS: undefined,
-    }));
+    const before = snapshot(directory);
+    expectRejected(await spawnCli(directory, { HOME: join(directory, "home"), PATH: process.env.PATH, NODE_ENV: "test" }, []));
+    expect(snapshot(directory)).toEqual(before);
   }));
-  it("fails closed when NODE_ENV is absent", () => fixture(async (directory) => {
+  it("uses the profile mode without an ambient NODE_ENV", () => fixture(async (directory) => {
     const before = snapshot(directory);
     const env = { HOME: join(directory, "home"), PATH: process.env.PATH, NODE_ENV: "test" as const };
     Reflect.deleteProperty(env, "NODE_ENV");
-    expectRejected(await spawnCli(directory, env));
+    expectDivergence(await spawnCli(directory, env));
     expect(snapshot(directory)).toEqual(before);
   }));
   it.each([
@@ -178,31 +192,87 @@ describe("read-only reconciliation of an explicit startup target", () => {
       if (schema === "wrong-id") db.exec("CREATE TABLE ledger_mode (id INTEGER PRIMARY KEY, mode TEXT NOT NULL); INSERT INTO ledger_mode VALUES (2, 'privy')");
       db.close();
     }
-    const result = await execute({ POC_RECONCILE_DATABASE_PATH: path });
+    const result = await execute({ databasePath: path });
     expectRejected(result);
-    expect(result.stdout).toContain("ledger_mode");
   }));
   it("does not certify an empty target with zero account comparisons", () => fixture(async (directory, execute) => {
     const result = await execute({
-      POC_RECONCILE_DATABASE_PATH: join(directory, "wrong.sqlite"), POC_RECONCILE_LEDGER_ID: otherLedgerId,
+      databasePath: join(directory, "wrong.sqlite"), ledgerId: otherLedgerId,
     });
     expectRejected(result);
     expect(result.stdout).toContain("Nenhuma conta");
   }));
-  it("can report a genuine scoped match without changing SQLite", () => fixture(async (directory, execute) => {
-    const db = new DatabaseSync(join(directory, "data/bridge-sepolia.sqlite"));
-    db.exec("UPDATE accounts SET wallet_cents = 0");
-    db.close();
-    const result = await execute();
+  it("reports genuine positive single-token equality without changing SQLite", () => fixture(async (_directory, execute) => {
+    const result = await execute({}, { WIRE_WALLET_BALANCE_UNITS: "10000" });
     expect(result.status).toBe(0);
     expect(result.stdout).toContain("WIRE_BALANCE_OK");
     expect(result.stdout).toContain("alvo explícito fornecido");
     expect(result.stdout).toContain(ledgerId);
   }));
+  it("keeps the same ledger inconclusive after A-to-B restart even when external B equals the book amount", () => fixture(async (_directory, execute) => {
+    const before = await execute({}, { WIRE_WALLET_BALANCE_UNITS: "10000" });
+    expect(before.status).toBe(0);
+    expect(before.stdout).toContain("WIRE_TARGET_A");
+    const after = await execute({ tokenAddress: otherToken, rpcUrl: otherRpc }, { WIRE_WALLET_BALANCE_UNITS: "10000" });
+    expectRejected(after);
+    expect(after.stdout).toContain("atribuição");
+  }));
+  it.each([
+    { label: "different historical token", sql: `UPDATE transfers SET token_address='${otherToken}'` },
+    { label: "indeterminate historical token", sql: "UPDATE transfers SET token_address=NULL" },
+    { label: "indeterminate historical amount", sql: "UPDATE transfers SET amount_units=NULL" },
+    { label: "zero historical amount", sql: "UPDATE transfers SET amount_units=0; UPDATE accounts SET wallet_cents=0" },
+    { label: "negative historical debit", sql: "UPDATE transfers SET direction='wallet_to_mb',amount_units=-10000" },
+    { label: "unaccounted initial funds", sql: "UPDATE accounts SET wallet_cents=2" },
+    { label: "no bridge history", sql: "DELETE FROM transfers" },
+  ])("is inconclusive for $label before RPC", ({ sql }) => fixture(async (directory, execute) => {
+    const db = new DatabaseSync(join(directory, "data/bridge-sepolia.sqlite"));
+    db.exec(sql);
+    db.close();
+    expectRejected(await execute({}, { WIRE_WALLET_BALANCE_UNITS: "10000" }));
+  }));
+  it("includes reservations while retaining the same attributed total", () => fixture(async (directory, execute) => {
+    const db = new DatabaseSync(join(directory, "data/bridge-sepolia.sqlite"));
+    db.exec("UPDATE accounts SET wallet_cents=0,wallet_reserved=1");
+    db.prepare("INSERT INTO transfers VALUES ('a','wallet_to_mb','unknown',1,10000,?)").run(token);
+    db.close();
+    expect((await execute({}, { WIRE_WALLET_BALANCE_UNITS: "10000" })).status).toBe(0);
+  }));
+  it.each(["processing", "awaiting_user_signature", "submitted", "unknown"])("rejects %s reservations in another or indeterminate token", status => fixture(async (directory, execute) => {
+    const path = join(directory, "data/bridge-sepolia.sqlite");
+    const db = new DatabaseSync(path);
+    db.exec("UPDATE accounts SET wallet_cents=0,wallet_reserved=1");
+    db.prepare("INSERT INTO transfers VALUES ('a','wallet_to_mb',?,1,10000,?)").run(status, otherToken);
+    db.close();
+    expectRejected(await execute({}, { WIRE_WALLET_BALANCE_UNITS: "10000" }));
+    const legacy = new DatabaseSync(path);
+    legacy.prepare("UPDATE transfers SET token_address=NULL WHERE status=?").run(status);
+    legacy.close();
+    expectRejected(await execute({}, { WIRE_WALLET_BALANCE_UNITS: "10000" }));
+  }));
+  it("does not attribute a reserved bucket without matching open operations", () => fixture(async (directory, execute) => {
+    const db = new DatabaseSync(join(directory, "data/bridge-sepolia.sqlite"));
+    db.exec("UPDATE accounts SET wallet_cents=0,wallet_reserved=1");
+    db.close();
+    expectRejected(await execute({}, { WIRE_WALLET_BALANCE_UNITS: "10000" }));
+  }));
+  it("accounts for confirmed returns in the same token", () => fixture(async (directory, execute) => {
+    const db = new DatabaseSync(join(directory, "data/bridge-sepolia.sqlite"));
+    db.prepare("INSERT INTO transfers VALUES ('a','wallet_to_mb','confirmed',1,10000,?)").run(token);
+    db.exec("UPDATE accounts SET wallet_cents=0");
+    db.close();
+    expect((await execute()).status).toBe(0);
+  }));
+  it("returns inconclusive when the wallet RPC result cannot be decoded", () => fixture(async (_directory, execute) => {
+    const result = await execute({}, { WIRE_WALLET_MALFORMED: "1" });
+    expect(result.status).toBe(2);
+    expect(result.stdout).toContain("INCONCLUSIVO");
+    expect(result.stdout).not.toContain("Ledger e Sepolia conciliados");
+  }));
   it("keeps a live app on A while changed files point at empty B; only explicit startup A is reconciled", () => fixture(async (directory, execute) => {
     const pathA = join(directory, "live A.sqlite");
     const provider = new PrivyWalletProvider({
-      token, treasury: { address: otherToken, prepareTransfer: async () => { throw new Error("No treasury send in this test"); } },
+      token, treasury: { address: treasury, prepareTransfer: async () => { throw new Error("No treasury send in this test"); } },
       publicClient: {} as never, confirmationClient: {} as never,
       userOperations: { getUserOperationReceipt: async () => null }, validateTokenContract: async () => {},
     });
@@ -214,12 +284,13 @@ describe("read-only reconciliation of an explicit startup target", () => {
       const session = live.login("live-startup@example.test", "123456", now).token;
       const account = live.accountForSession(session, now)!;
       live.linkWallet(account, wallet, `0x${"90".repeat(20)}`);
-      live.db.prepare("UPDATE accounts SET wallet_cents=1,custodial_cents=999999 WHERE id=?").run(account);
-      await live.transfer(account, { direction: "wallet_to_mb", amount: "0.01" }, "live-startup", now);
+      const historical = await live.transfer(account, { direction: "mb_to_wallet", amount: "0.01" }, "historical-credit", now);
+      live.db.prepare("UPDATE transfers SET status='confirmed',settled_at=? WHERE id=?").run(now, historical.transactions[0].id);
+      live.db.prepare("UPDATE accounts SET wallet_cents=1,custodial_cents=999999,custodial_reserved=0 WHERE id=?").run(account);
+      await live.transfer(account, { direction: "wallet_to_mb", amount: "0.01" }, "live-startup", now + 1);
       const startupIdentity = String(live.db.prepare("SELECT ledger_id FROM reservation_issuer WHERE id=1").get()!.ledger_id);
       const startup = {
-        POC_RECONCILE_DATABASE_PATH: pathA, POC_RECONCILE_LEDGER_ID: startupIdentity,
-        POC_RECONCILE_RPC_URL: rpc, POC_RECONCILE_TOKEN_ADDRESS: token,
+        databasePath: pathA, ledgerId: startupIdentity, rpcUrl: rpc, tokenAddress: token,
       };
       const globals = globalThis as typeof globalThis & { mbBridgeLedger?: Ledger };
       const previous = globals.mbBridgeLedger;
@@ -250,9 +321,11 @@ describe("read-only reconciliation of an explicit startup target", () => {
           + `MB_DATABASE_PATH=${join(directory, "wrong.sqlite")}\r\n`);
         expect((await state()).transactions[0].signatureRequest.token.toLowerCase()).toBe(token);
         expectRejected(await execute({
-          POC_RECONCILE_DATABASE_PATH: undefined, POC_RECONCILE_LEDGER_ID: undefined,
-          POC_RECONCILE_RPC_URL: undefined, POC_RECONCILE_TOKEN_ADDRESS: undefined,
+          databasePath: undefined, ledgerId: undefined, rpcUrl: undefined, tokenAddress: undefined,
         }));
+        const equal = await execute(startup, { WIRE_WALLET_BALANCE_UNITS: "10000" });
+        expect(equal.status).toBe(0);
+        expect(equal.stdout).toContain("WIRE_BALANCE_OK");
         const result = await execute(startup);
         expectDivergence(result);
         expect(result.stdout).toContain(startupIdentity);

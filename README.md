@@ -39,15 +39,13 @@ O modo padrão é `simulated`. Para a PoC real, defina `WALLET_PROVIDER=privy` e
 
 Confirmação e falha on-chain atribuída exigem concordância dos dois leitores sobre transação, receipt, chain ID, eventos e bloco canônico. Cada cabeça `safe` deve ser coerente; o checkpoint comum fica em `min(safeA.number, safeB.number)`, com hash canônico corroborado em ambos. O receipt deve ser canônico nos dois e não posterior a esse checkpoint; as pontas não precisam ter a mesma altura. Isso pode levar minutos, sem bypass. URLs HTTPS de origens normalizadas distintas são apenas o mínimo validado; o operador deve selecionar provedores operacionalmente independentes. Conluio ou erro comum continua sendo um limite. Hash ou ACK não confirma saldo.
 
-Depois de preencher o ambiente, execute `npm run preflight:poc`: valida offline a mesma configuração do runtime, incluindo segundo RPC explícito, HTTPS, origens normalizadas distintas e chave correspondente à tesouraria. Não imprime valores nem consulta serviços. Em seguida, no ambiente Sepolia autorizado, execute `npm run diagnose:sepolia`: somente leitura, exige Sepolia e suporte `safe`/consulta canônica por número nos dois leitores, checkpoint comum, token, saldos da tesouraria e EntryPoint do bundler. Não envia transações nem autentica Privy; resultado positivo é uma observação daquele instante, não garantia de liquidação futura.
-
-Preflight, diagnóstico e servidor usam o mesmo modo/diretório Next: shell > `.env.<modo>.local` > `.env.local` > `.env.<modo>` > `.env` (`test` ignora `.env.local`). A reconciliação **não relê `.env` nem descobre o processo ativo**: exige alvo explícito preservado do startup, com caminho absoluto, identidade do ledger, RPC e token. Veja os [comandos POSIX/PowerShell](docs/reproduzir-localmente.md#alvo-explícito-de-reconciliação).
+Preserve um perfil de startup privado fora do repositório e use **o mesmo caminho absoluto** em toda a sequência Privy: `npm run poc:profile -- --profile "$PROFILE" -- preflight`, depois `diagnose` e `dev` (perfil `development`), ou `build` / `start` (perfil `production`). Reinícios repetem o mesmo perfil. O wrapper fixa modo, SQLite, RPCs, token e tesouraria antes de carregar o Next; shell e `.env` posteriores não redirecionam esses campos. Preflight é offline; diagnóstico contata os serviços autorizados somente para leitura. Veja o [formato e comandos POSIX/PowerShell](docs/reproduzir-localmente.md#ambiente-e-modo-dos-comandos).
 
 Na devolução AA, os dois leitores devem corroborar chain ID, bytecode e seis decimais do token fixado antes da assinatura. Essa proveniência privada persiste; atestações antigas baseadas só no primário exigem nova validação antes do claim, enquanto trabalho já corroborado pode retransmitir sem leituras redundantes durante indisponibilidade. Localizadores de bundle são extraídos da resposta bruta e persistidos sem depender da formatação de campos acessórios nem de confirmação RPC. Isso recupera dicas já capturadas, não histórico nunca descoberto. `submitted`/`unknown` mantêm reserva sem crédito até evidência comum `safe`. Recuperação cobre bloqueios novos e predecessores, inclusive token autenticado por uma versão anterior ainda parado na sentinela; ambiguidade e falha legada sem atribuição continuam manuais.
 
 ### Executar a PoC no navegador (modo `privy`)
 
-Com `WALLET_PROVIDER=privy` e o ambiente validado, `npm run dev` exibe a faixa **"Testnet Sepolia — ativos de teste, não é produto oficial"** e esconde os controles exclusivos do simulador (laboratório, escolha de resultado, troca de rede e reinício). O SDK `@privy-io/react-auth` só é carregado no navegador quando `GET /api/state` devolve `mode: "privy"` e um `privyAppId` público; no modo simulado ele não é baixado.
+Com o perfil `development` validado, `npm run poc:profile -- --profile "$PROFILE" -- dev` exibe a faixa **"Testnet Sepolia — ativos de teste, não é produto oficial"** e esconde os controles exclusivos do simulador. O SDK `@privy-io/react-auth` só é carregado no navegador quando `GET /api/state` devolve `mode: "privy"` e um `privyAppId` público; no modo simulado ele não é baixado.
 
 #### Fluxo ERC-4337 (account abstraction)
 
@@ -234,10 +232,10 @@ Com o ambiente da PoC Sepolia configurado, há ainda duas verificações com red
 
 ```sh
 npm run test:integration   # suíte contra a Sepolia; somente leitura por padrão (POC_INTEGRATION_WRITE=1 envia transações de teste)
-npm run reconcile:onchain  # exige POC_RECONCILE_* preservados no startup; não carrega .env
+npm run reconcile:onchain -- --profile "$PROFILE" # mesmo caminho absoluto retido no startup
 ```
 
-A reconciliação compara somente o alvo de startup fornecido explicitamente. Confere a identidade do SQLite e seu binding `privy`, token não zero e pelo menos uma conta vinculada. Alvo ausente/incompatível ou nenhuma comparação retornam 2, sem migrar. Preserve o perfil de lançamento original; editar `.env` não redefine esse alvo nem o processo já aberto. Código 0 só descreve esse confronto, não prova servidor ativo, finality, solvência ou liquidação.
+A reconciliação valida a identidade/binding `privy` e compara somente o alvo do perfil retido, sem reler `.env`, migrar ou exigir chave privada. Retornos: 0 igualdade atribuível ao token único selecionado; 1 divergência numérica; 2 alvo inválido, nenhuma conta comparável, histórico misto/indeterminado ou saldo sem origem explicada. Não é contabilidade multiativo nem prova de processo ativo, finality, solvência ou liquidação.
 
 ## Integração
 

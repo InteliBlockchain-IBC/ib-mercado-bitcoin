@@ -130,38 +130,34 @@ TREASURY_PRIVATE_KEY=0x...
 MOCK_USDC_ADDRESS=            # preenchido no passo 3.4
 ```
 
-Deixe **uma única** linha `WALLET_PROVIDER`. Após preencher também `MOCK_USDC_ADDRESS` no passo 3.4, valide offline sem expor valores (antes disso, a ausência do token deve falhar):
-
-```bash
-npm run preflight:poc
-```
-
-O preflight usa o mesmo validador do runtime: exige segundo RPC explícito HTTPS, origem normalizada distinta e chave correspondente à tesouraria, além dos demais campos. Não consulta serviços nem certifica readiness de rede. No simulado nenhuma configuração externa é necessária. Não prossiga para o app Privy sem completar também o diagnóstico do passo 3.5.
+Após preencher o token no passo 3.4, prepare o binding e o perfil abaixo antes de executar qualquer comando Privy.
 
 ### Ambiente e modo dos comandos
 
-Execute os comandos na raiz do projeto. O loader oficial `@next/env` usa shell > `.env.<modo>.local` > `.env.local` > `.env.<modo>` > `.env`; no modo `test`, ignora `.env.local`. Shell também vence os arquivos durante expansão de variáveis. Não deixe um override de desenvolvimento contradizer a configuração inspecionada.
-
-Para desenvolvimento, use o mesmo terminal e modo em todos os passos:
+Configure `MB_RESERVATION_SIGNING_KEY_PATH` e `MB_RESERVATION_VERIFY_KEY_PATH` com o par local preservado. Com o servidor parado, escolha um SQLite absoluto e faça o binding:
 
 ```sh
-export NODE_ENV=development
-npm run preflight:poc
-npm run diagnose:sepolia
-npm run dev
+export MB_DATABASE_PATH="/caminho/pessoal/bridge-sepolia.sqlite"
+npm run reservation:key -- bind --database "$MB_DATABASE_PATH" --public "$MB_RESERVATION_VERIFY_KEY_PATH" --mode privy
+export PROFILE="/caminho/pessoal/startup.json"
 ```
 
-Para produção, use `export NODE_ENV=production`, depois os mesmos checks e `npm run build` / `npm run start`. Não execute diagnóstico de rede sem autorização. O preflight é offline; o diagnóstico é somente leitura, mas contata serviços.
+Crie uma única vez esse JSON privado fora do repositório, com permissões pessoais (`0600` em POSIX, ACL privada no Windows). Campos obrigatórios, sem extras: `schema` = `mbwb.poc.startup-profile.v1`; `mode` = `development` ou `production`; `databasePath` = caminho absoluto do SQLite vinculado; `ledgerId` = UUID minúsculo emitido pelo binding; `rpcUrl` e `confirmationRpcUrl` = os dois HTTPS de origens distintas; `tokenAddress` e `treasuryAddress` = endereços não zero. Use valores do lançamento autorizado, não reconstrua o arquivo de um `.env` alterado. Não publique, projete nem versione o perfil: URLs podem conter segredos. Credenciais Privy/Pimlico, chave da tesouraria e caminhos das chaves do emissor continuam no ambiente/cofre ou `.env.local`.
 
-No PowerShell, use `$env:NODE_ENV = "development"` (ou `"production"`), seguido de `npm.cmd run preflight:poc`, `npm.cmd run diagnose:sepolia` e `npm.cmd run dev` (ou `npm.cmd run build` / `npm.cmd run start`). O modo deve coincidir também no build e startup. A suíte de integração seleciona desenvolvimento por padrão apesar do modo test do Vitest; produção precisa ser explícita.
+Na raiz do projeto, retenha o **mesmo caminho absoluto** para toda a linha do tempo:
 
-Configure também `MB_RESERVATION_SIGNING_KEY_PATH` e `MB_RESERVATION_VERIFY_KEY_PATH` com o par local criado no modo simulado. Com o servidor parado, faça o binding do banco Privy, sem transações de rede:
-
-```bash
-npm run reservation:key -- bind --database data/bridge-sepolia.sqlite --public "$MB_RESERVATION_VERIFY_KEY_PATH" --mode privy
+```sh
+npm run poc:profile -- --profile "$PROFILE" -- preflight
+npm run poc:profile -- --profile "$PROFILE" -- diagnose
+npm run poc:profile -- --profile "$PROFILE" -- dev
+# Reiniciar desenvolvimento: repita dev acima, sem recapturar o perfil.
 ```
 
-Use o mesmo caminho definido em `MB_DATABASE_PATH`, se personalizado. A chave privada permanece fora do repositório e não deve ser projetada. Um banco já vinculado recusa outra chave; restaure a original em vez de substituir a identidade do emissor.
+Produção exige perfil `mode=production`: use os mesmos `preflight` e `diagnose`, depois `npm run poc:profile -- --profile "$PROFILE" -- build` e `npm run poc:profile -- --profile "$PROFILE" -- start`. Para reiniciar, repita `start` com esse mesmo arquivo. Desenvolvimento exige `mode=development`. Não execute diagnóstico de rede sem autorização; preflight é offline. `dev`/`start` escutam somente em `127.0.0.1`; `PORT` opcional é preservado.
+
+No PowerShell, defina `$PROFILE = "C:\Pasta pessoal\startup.json"` e use `npm.cmd run poc:profile -- --profile "$PROFILE" -- preflight`, depois `diagnose` e `dev` (ou `build` e `start` em produção). Caminhos com espaços e JSON CRLF são aceitos; o arquivo deve usar caminhos absolutos nativos da máquina.
+
+O wrapper verifica arquivo, identidade e binding existentes somente leitura **antes** de iniciar o filho. Fixa `NODE_ENV`, `WALLET_PROVIDER=privy`, `MB_DATABASE_PATH`, ambos RPCs, token e tesouraria antes do Next. Esses campos vencem shell e arquivos `.env`; demais variáveis seguem a precedência oficial Next shell > `.env.<modo>.local` > `.env.local` > `.env.<modo>` > `.env` (`test` ignora `.env.local`). Não há descoberta de servidor ativo nem alvo implícito. Se perdeu o perfil original, pare e relance com um perfil explicitamente preservado. O simulado continua usando `npm run dev` normalmente.
 
 ### 3.3 ETH Sepolia para a tesouraria
 
@@ -195,7 +191,7 @@ bash scripts/poc/deploy-mock-usdc.sh 5000 0xENDERECO_DO_TOKEN
 ### 3.5 Diagnóstico on-chain
 
 ```bash
-npm run diagnose:sepolia
+npm run poc:profile -- --profile "$PROFILE" -- diagnose
 ```
 
 Todas as linhas devem dar `PASS` e o comando sair com código 0: **ambos** os RPCs em Sepolia (11155111), suporte `safe`, cabeça canônica consultável por número e checkpoint comum no mínimo das duas alturas, com hash corroborado; depois bytecode/6 decimais, saldos positivos de ETH/mUSDC na tesouraria e EntryPoint v0.6 do Pimlico. As pontas `safe` não precisam coincidir. O comando é somente leitura, não envia e não imprime endpoints/chaves ou erros brutos de provedores. Não autentica Privy nem garante liquidação futura. Se o segundo leitor estiver indisponível, em chain errada ou sem `safe`, corrija antes de prosseguir.
@@ -203,7 +199,7 @@ Todas as linhas devem dar `PASS` e o comando sair com código 0: **ambos** os RP
 ### 3.6 Rodar e testar no navegador
 
 ```bash
-npm run dev
+npm run poc:profile -- --profile "$PROFILE" -- dev
 ```
 
 Em <http://127.0.0.1:3000>:
@@ -236,30 +232,15 @@ O certificado de reserva autentica a captura assinada, protege os dados público
 
 #### Alvo explícito de reconciliação
 
-Preflight/diagnóstico consultam a configuração Next atual; isso não identifica o SQLite, token ou RPC que um servidor já aberto reteve. A reconciliação **não carrega `.env` e não descobre o processo ativo**. Seu relatório vale somente para o alvo explícito fornecido.
+A reconciliação usa exatamente o mesmo perfil privado retido do lançamento e de todos os reinícios. Não carrega `.env` nem descobre o processo ativo:
 
-**Antes de iniciar o servidor**, preserve seu perfil de lançamento privado, com `MB_DATABASE_PATH` absoluto e os valores reais de lançamento já exportados. Capture os campos abaixo nesse mesmo perfil; não os reconstrua relendo um `.env` editado depois. O `ledgerId` é o emitido pelo binding com `npm run reservation:key`.
-
-```bash
-export POC_RECONCILE_DATABASE_PATH="$MB_DATABASE_PATH"
-export POC_RECONCILE_LEDGER_ID="<ledgerId do binding deste SQLite>"
-export POC_RECONCILE_RPC_URL="$ALCHEMY_RPC_URL"
-export POC_RECONCILE_TOKEN_ADDRESS="$MOCK_USDC_ADDRESS"
-# Opcional: export POC_RECONCILE_TREASURY_ADDRESS="$TREASURY_ADDRESS"
+```sh
+npm run reconcile:onchain -- --profile "$PROFILE"
 ```
 
-PowerShell, no mesmo perfil privado de lançamento:
+PowerShell: `npm.cmd run reconcile:onchain -- --profile "$PROFILE"`. Não passe URLs com chave em argumentos nem projete valores.
 
-```powershell
-$env:POC_RECONCILE_DATABASE_PATH = $env:MB_DATABASE_PATH
-$env:POC_RECONCILE_LEDGER_ID = "<ledgerId do binding deste SQLite>"
-$env:POC_RECONCILE_RPC_URL = $env:ALCHEMY_RPC_URL
-$env:POC_RECONCILE_TOKEN_ADDRESS = $env:MOCK_USDC_ADDRESS
-```
-
-Depois, numa sessão que retém esse perfil original, execute `npm run reconcile:onchain` (`npm.cmd` no PowerShell). `NODE_ENV` e `WALLET_PROVIDER=privy` também devem ser os fornecidos no lançamento; para `next dev`, modo `development`; para `next start`, `production`. Não passe URL com chave em argumentos nem projete valores. Se não reteve o alvo do processo aberto, não presuma correspondência: reinicie com perfil preservado.
-
-Exige caminho absoluto e identidade correspondente em `reservation_issuer`, binding SQLite `privy`, token não zero e conta vinculada para comparar. Retornos: 0 confronto consistente **nesse alvo**, 1 divergência, 2 alvo/configuração inválida ou nenhuma conta comparável. Sem chave privada, alteração ou migração do SQLite. O identificador/token e fingerprint do RPC na saída identificam o alvo, não comprovam qual servidor está ativo, liquidação ou solvência; divergência transitória nunca autoriza ajuste de saldo.
+Exige caminho absoluto, identidade correspondente em `reservation_issuer`, binding SQLite `privy`, token não zero e conta vinculada. Retornos: **0** igualdade atribuível ao token selecionado nesse alvo; **1** divergência numérica; **2** perfil/configuração inválida, nenhuma conta comparável, histórico confirmado com token misto/indeterminado, valor indeterminado ou total da wallet não explicado pelo histórico. É uma comparação conservadora de ativo único, não contabilidade multiativo. Sem chave privada, alterações ou migrações. O relatório não prova qual servidor está ativo, liquidação ou solvência; divergência nunca autoriza ajuste de saldo.
 
 `npm run test:integration` continua somente leitura por padrão; `POC_INTEGRATION_WRITE=1` envia transações de teste e requer autorização separada.
 

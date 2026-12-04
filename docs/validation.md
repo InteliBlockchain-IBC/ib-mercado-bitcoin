@@ -27,9 +27,9 @@ Inclua descoberta pela resposta bruta real com campos acessórios inválidos, pe
 
 | Verificação | O que faz | Resultado esperado |
 | --- | --- | --- |
-| `npm run preflight:poc` | Offline: mesmo validador do runtime; segundo RPC explícito, dois HTTPS com origens normalizadas distintas, token e chave/endereço da tesouraria, campos Privy presentes. Simulado dispensa configuração externa. Não imprime valores. | Código 0; não certifica serviços. |
-| `npm run diagnose:sepolia` | Somente leitura: Sepolia, `safe`, cabeça canônica por número e checkpoint comum mínimo corroborado em **ambos** os RPCs; bytecode/6 decimais do token, ETH/mUSDC da tesouraria e Pimlico EntryPoint v0.6. Não envia nem imprime endpoints/chaves; não autentica Privy. | Código 0 e todas `PASS` naquele instante; não garante liquidação futura. |
-| `npm run reconcile:onchain` com `POC_RECONCILE_*` preservados do startup | Somente leitura do alvo explícito: caminho absoluto, identidade SQLite, RPC e token; confere binding `privy` e token não zero. Não relê `.env`, descobre servidor, migra ou exige privada. | 0: sem divergência nesse alvo/instante; 1: divergência; 2: alvo/configuração inválida ou nenhuma conta comparada. Não prova correspondência automática com processo ativo ou liquidação. |
+| `npm run poc:profile -- --profile "$PROFILE" -- preflight` | Mesmo perfil privado retido do lançamento; offline, valida configuração runtime, ambos HTTPS/origens e chave/endereço. Não imprime valores. | Código 0; não certifica serviços. |
+| `npm run poc:profile -- --profile "$PROFILE" -- diagnose` | Mesmo perfil retido. Somente leitura: Sepolia/safe/checkpoint comum dos dois RPCs, token, tesouraria e EntryPoint. Não autentica Privy. | Código 0 e todas `PASS` naquele instante; não garante liquidação futura. |
+| `npm run reconcile:onchain -- --profile "$PROFILE"` | Mesmo perfil absoluto de startup/restart; somente leitura, identidade SQLite/binding `privy` e token. Não relê `.env`, descobre servidor, migra ou exige privada. | 0: igualdade atribuível ao token único; 1: divergência; 2: alvo inválido, nenhuma conta, histórico misto/indeterminado ou saldo sem origem explicada. Não é contabilidade multiativo, prova de processo ativo ou solvência. |
 | `npm run test:integration` | Suíte Sepolia real; leitura por padrão. `POC_INTEGRATION_WRITE=1` envia transações e gasta ativos de teste. Requer autorização e ambiente de teste dedicado. | Resultado novo não registrado aqui. |
 
 ## Evidência ponta a ponta (16/11/2026)

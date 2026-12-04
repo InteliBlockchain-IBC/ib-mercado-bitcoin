@@ -17,6 +17,8 @@
 
 A devolução exige token corroborado nos dois leitores antes da assinatura; prova antiga só primária é revalidada antes do claim. Proveniência corroborada sobrevive à indisponibilidade sem renovar orçamento. Candidatos retidos são verificados antes do bundler; nova dica bruta é persistida antes de sua verificação. Recuperação cobre token já autenticado em versão anterior, sem reviver ambiguidade. Tipos hex equivalentes são normalizados por valor, nunca conflitos. Reconciliação exige alvo explícito preservado do startup com identidade, caminho absoluto, RPC e token: não relê `.env` nem presume qual processo está ativo, e não aprova zero comparações. Até `safe`, ACK/mineração pode deixar `submitted`/`unknown`, reserva mantida e nenhum crédito.
 
+Launch, restart e checks Privy usam o mesmo perfil JSON privado preservado via `poc:profile`; a reconciliação recebe esse arquivo com `--profile`. Só há comparação 0/1 quando o saldo da wallet e resto são explicados por histórico confirmado no token selecionado, e o reservado corresponde às operações abertas nesse mesmo token. Outro token, token/quantidade indeterminados, reserva sem atribuição, fundos iniciais não explicados ou leitura RPC incompleta retornam inconclusivo 2, nunca crédito/estorno. Não é contabilidade multiativo.
+
 ### Publicação e demonstração
 
 - A evolução está na [PR #3](https://github.com/m4rcusml/ib-mercado-bitcoin/pull/3). Merge depende dos gates locais/CI e de revisão final válida, não apenas da ausência de conflitos.
