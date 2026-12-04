@@ -2,6 +2,7 @@ import { trustedPublicKey } from './public-key.mjs';
 import { createOfflineRuntime, executeCircuit, loadBackendClasses, ZK_OPTIONS } from '../../private-ledger-snapshot/lib/runtime.mjs';
 import { parseReservationCapture, publicReservation, reservationExpected, reservationNoirInputs, parseReservationCertificate, verifyReservationAttestation } from '../../../src/lib/domain/reservation-certificate.ts';
 import { readPinnedCircuit, readVerificationKey, readParameterManifest, PARAMETER_DIRECTORY, TRUST } from './artifacts.mjs';
+import { invalidProofEncoding } from '../../private-ledger-snapshot/lib/verification-error.mjs';
 
 export async function generateReservationProof(circuit, witness, api) {
   const { UltraHonkBackend } = await loadBackendClasses();
@@ -15,14 +16,6 @@ export async function checkReservationProof(proof, verificationKey, api) {
     if (invalidProofEncoding(error)) return false;
     throw error;
   }
-}
-
-// These two proof-decoding errors were observed with the pinned bb.js SDK.
-// Runtime, CRS, allocation and unrecognized backend failures must still throw.
-function invalidProofEncoding(error) {
-  if (!(error instanceof Error)) return false;
-  return error.message === 'Cannot aggregate: incoming pairing points are at infinity (probably uninitialized).'
-    || /^Assertion failed: \(vec\[0\] < uint256_t\(bb::fr::modulus\)\)\r?\n\s*Left\s*: 0x[0-9a-f]{64}\r?\n\s*Right\s*: 0x30644e72e131a029b85045b68181585d2833e84879b9709143e1f593f0000001\r?\n\s*Reason\s*: Non-canonical scalar field element: value >= fr::modulus$/.test(error.message);
 }
 
 export async function proveReservation(value) {

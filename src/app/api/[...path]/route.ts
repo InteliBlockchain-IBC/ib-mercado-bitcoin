@@ -9,6 +9,8 @@ import { stateEventStream } from "../../../lib/server/sse.ts";
 import { parseSignedUserOperation } from "../../../lib/chain/smart-account.ts";
 import { snapshotProofService } from "../../../lib/server/snapshot-proof.ts";
 import { reservationProofService } from "../../../lib/server/reservation-proof.ts";
+import type { BridgeState } from "../../../lib/domain/contracts.ts";
+import { assertSessionReference, sessionState } from "../../../lib/server/session-context.ts";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -49,7 +51,8 @@ export async function GET(request: Request): Promise<Response> {
       return stateEventStream(ledger, token, request.signal);
     }
     if (path !== "/api/state") throw new BridgeError("NOT_FOUND", "Endpoint não encontrado.", 404);
-    return responseJson(ledger.state(ledger.accountForSession(sessionToken(request))));
+    const token = sessionToken(request);
+    return responseJson(sessionState(ledger.state(ledger.accountForSession(token)), token));
   } catch (error) { return errorResponse(error); }
 }
 
@@ -68,11 +71,11 @@ export async function POST(request: Request): Promise<Response> {
       const body = await readJson(request);
       const login = ledger.login(body.email, body.code);
       const secure = new URL(request.url).protocol === "https:" ? "; Secure" : "";
-      return responseJson(login.state, 200, { "Set-Cookie": `mb_demo_session=${login.token}; Path=/; HttpOnly; SameSite=Strict; Max-Age=86400${secure}` });
+      return responseJson(sessionState(login.state, login.token), 200, { "Set-Cookie": `mb_demo_session=${login.token}; Path=/; HttpOnly; SameSite=Strict; Max-Age=86400${secure}` });
     }
     if (path === "/api/auth/logout") {
       ledger.logout(token);
-      return responseJson(ledger.state(null), 200, { "Set-Cookie": "mb_demo_session=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0" });
+      return responseJson(sessionState(ledger.state(null), null), 200, { "Set-Cookie": "mb_demo_session=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0" });
     }
     const accountId = ledger.accountForSession(token);
     if (!accountId) throw new BridgeError("UNAUTHORIZED", "Entre na conta de demonstração para continuar.", 401);
@@ -101,45 +104,48 @@ export async function POST(request: Request): Promise<Response> {
       }));
     }
     // Demais rotas autenticadas alteram o estado: avisa as conexões SSE da conta (outras abas).
-    const response = await handleAccountAction(request, path, ledger, accountId, privy);
+    const next = await handleAccountAction(request, path, ledger, accountId, privy, token);
     ledger.notifyChange(accountId);
-    return response;
+    if (ledger.accountForSession(token) !== accountId) throw new BridgeError("UNAUTHORIZED", "Entre na conta de demonstração para continuar.", 401);
+    return responseJson(sessionState(next, token));
   } catch (error) { return errorResponse(error); }
 }
 
-async function handleAccountAction(request: Request, path: string, ledger: ReturnType<typeof getLedger>, accountId: string, privy: boolean): Promise<Response> {
+async function handleAccountAction(request: Request, path: string, ledger: ReturnType<typeof getLedger>, accountId: string, privy: boolean, token: string | null): Promise<BridgeState> {
     if (path === "/api/wallet/activate") {
       if (privy) {
         throw new BridgeError("WALLET_LINK_REQUIRED", "No modo Privy a wallet é vinculada pelo login Privy. Use POST /api/wallet/link com o token de acesso Privy.", 409);
       }
-      return responseJson(await ledger.activateWallet(accountId));
+      return ledger.activateWallet(accountId);
     }
     if (path === "/api/wallet/link") {
       if (!privy) throw new BridgeError("PRIVY_DISABLED", "A vinculação Privy só está disponível com WALLET_PROVIDER=privy.", 409);
       const body = await readJson(request);
+      assertSessionReference(token, body.expectedSessionId);
       // A EOA vem do Privy e a smart account da factory on-chain, ambas no servidor; nunca do corpo.
       const linked = await resolveLinkedSmartAccount(getPrivyAuthClient(), body.privyAccessToken, (owner) => getSmartAccountDeriver()(owner));
-      return responseJson(ledger.linkWallet(accountId, linked.smartAccount, linked.ownerAddress));
+      if (ledger.accountForSession(token) !== accountId) throw new BridgeError("UNAUTHORIZED", "Entre na conta de demonstração para continuar.", 401);
+      return ledger.linkWallet(accountId, linked.smartAccount, linked.ownerAddress);
     }
     if (path === "/api/transfers") {
       const body = await readJson(request);
-      return responseJson(await ledger.transfer(accountId, body, request.headers.get("idempotency-key")));
+      return ledger.transfer(accountId, body, request.headers.get("idempotency-key"));
     }
     const submission = SUBMISSION_PATH.exec(path);
     if (submission) {
       const body = await readJson(request);
-      return responseJson(ledger.submitUserOperation(accountId, submission[1], body.userOpHash, Date.now(), undefined, true));
+      return ledger.submitUserOperation(accountId, submission[1], body.userOpHash, Date.now(), undefined, true);
     }
     // Retenta operações pendentes (inclusive `unknown`) sem liberar reserva sem evidência.
-    if (path === "/api/reconciliation/advance") return responseJson(await ledger.advance(accountId));
+    if (path === "/api/reconciliation/advance") return ledger.advance(accountId);
     if (path.startsWith("/api/simulation/") && privy) {
       throw new BridgeError("SIMULATION_DISABLED", "Rotas de simulação ficam desativadas no modo Privy.", 403);
     }
-    if (path === "/api/simulation/advance") return responseJson(await ledger.advance(accountId));
+    if (path === "/api/simulation/advance") return ledger.advance(accountId);
     if (path === "/api/simulation/network") {
       const body = await readJson(request);
-      return responseJson(ledger.setNetwork(accountId, body.chainId));
+      return ledger.setNetwork(accountId, body.chainId);
     }
-    if (path === "/api/simulation/reset") return responseJson(ledger.reset(accountId));
+    if (path === "/api/simulation/reset") return ledger.reset(accountId);
     throw new BridgeError("NOT_FOUND", "Endpoint não encontrado.", 404);
 }

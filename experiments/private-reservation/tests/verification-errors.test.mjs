@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { spawnSync } from 'node:child_process';
 import { fixture } from './fixture.mjs';
 import { verifyReservation, checkReservationProof } from '../lib/proof.mjs';
+import { invalidProofEncoding } from '../../private-ledger-snapshot/lib/verification-error.mjs';
 import { TRUST, ROOT, PARAMETER_DIRECTORY, readVerificationKey } from '../lib/artifacts.mjs';
 import { publicReservation, reservationPublicInputs, parseReservationCertificateBytes, serializeReservationCertificate, verifyReservationAttestation } from '../../../src/lib/domain/reservation-certificate.ts';
 
@@ -46,4 +47,31 @@ test('unknown SDK/runtime exceptions remain operational and are not converted to
   const failure = new Error('RUNTIME_UNAVAILABLE');
   const api = { async circuitVerify() { throw failure; } };
   await assert.rejects(checkReservationProof({ proof: new Uint8Array(Buffer.from(f.certificate.proof.proof, 'base64')), publicInputs: f.certificate.proof.publicInputs }, readVerificationKey(), api), error => error === failure);
+});
+
+test('proof-decoding classifier accepts only the two exact pinned SDK errors', () => {
+  const pairing = 'Cannot aggregate: incoming pairing points are at infinity (probably uninitialized).';
+  const scalar = [
+    'Assertion failed: (vec[0] < uint256_t(bb::fr::modulus))',
+    `Left   : 0x${'f'.repeat(64)}`,
+    'Right  : 0x30644e72e131a029b85045b68181585d2833e84879b9709143e1f593f0000001',
+    'Reason : Non-canonical scalar field element: value >= fr::modulus',
+  ].join('\n');
+  assert.equal(invalidProofEncoding(new Error(pairing)), true);
+  assert.equal(invalidProofEncoding(new Error(scalar)), true);
+  assert.equal(invalidProofEncoding(new Error(scalar.replace(/\n/g, '\r\n'))), true);
+
+  const nearMatches = [
+    `${pairing}\n`,
+    ` ${pairing}`,
+    pairing.replace('at infinity', 'at Infinity'),
+    scalar.replace('Assertion failed:', 'assertion failed:'),
+    scalar.replace('Left   :', 'LEFT   :'),
+    scalar.replace('0x30644e72e131a029b85045b68181585d2833e84879b9709143e1f593f0000001', `0x${'0'.repeat(64)}`),
+    scalar.replace('Reason : Non-canonical', 'Reason : Noncanonical'),
+    scalar.split('\n').slice(0, 3).join('\n'),
+    `${scalar} `,
+  ];
+  for (const message of nearMatches) assert.equal(invalidProofEncoding(new Error(message)), false, message);
+  for (const value of [undefined, null, pairing, { message: pairing }, 0]) assert.equal(invalidProofEncoding(value), false);
 });

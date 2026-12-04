@@ -86,6 +86,16 @@ export interface BridgeState {
   mode: ProviderMode;
   /** App ID público do Privy (nunca o segredo); nulo no modo simulado. */
   privyAppId: string | null;
+  /**
+   * Referência estável da sessão HTTP/SSE, decorada pelo servidor. O domínio e o estado anônimo
+   * sempre expõem `null`; ela nunca é o token nem um hash direto do token.
+   */
+  sessionId: string | null;
+  /**
+   * Identidade da conta e revisão monotônica persistida do estado observável. `null` para visitante.
+   * Comparar revisões permite descartar snapshots HTTP/SSE que chegaram fora de ordem.
+   */
+  snapshot: { accountId: string; revision: string } | null;
   network: { name: "Sepolia"; chainId: 11155111; connectedChainId: number };
   user: { email: string } | null;
   wallet: {
@@ -134,4 +144,6 @@ export interface SubmissionInput {
 /** Corpo de `POST /api/wallet/link`. */
 export interface WalletLinkInput {
   privyAccessToken: string;
+  /** Referência da sessão que originou a intenção; o servidor recusa se ela já não for a atual. */
+  expectedSessionId: string;
 }

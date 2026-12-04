@@ -39,6 +39,8 @@ function stateWith(overrides: Partial<Transaction> = {}): BridgeState {
   return {
     mode: "simulated",
     privyAppId: null,
+    sessionId: null,
+    snapshot: { accountId: "notice-account", revision: "0" },
     network: { name: "Sepolia", chainId: 11155111, connectedChainId: 11155111 },
     user: { email: "notice@example.com" },
     wallet: { active: true, address: null, ownerAddress: null, simulated: true, smartAccount: null },

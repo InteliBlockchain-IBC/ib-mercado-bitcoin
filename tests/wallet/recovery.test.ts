@@ -8,12 +8,26 @@ import { encodeFunctionData, parseAbi } from "viem";
 import { encodeTransferCall, parseSignedUserOperation } from "../../src/lib/chain/index.ts";
 import type { ExpectedTransfer, ReceiptReader, UserOperationReceiptLike, VerificationResult } from "../../src/lib/chain/index.ts";
 import { Ledger, getLedger } from "../../src/lib/domain/ledger.ts";
+import type { BridgeState } from "../../src/lib/domain/contracts.ts";
+import { dropStateRevisionTriggers } from "../../src/lib/domain/state-revision.ts";
 import { PrivyWalletProvider, createPrivyWalletProvider } from "../../src/lib/wallet/privy-wallet-provider.ts";
 import { registerPrivyFactory, type BroadcastPreflightResult, type PersistedOperation } from "../../src/lib/wallet/wallet-provider.ts";
 import * as reservationKeyModule from "../../src/lib/server/reservation-key.ts";
 import { register } from "../../src/instrumentation.ts";
 import { POST } from "../../src/app/api/[...path]/route.ts";
 import { syntheticLedger, syntheticReservationKeys } from "../helpers/synthetic-ledger.ts";
+
+/** Old releases did not have modern revision triggers when these columns were absent. */
+function emulateLegacySchema(ledger: Ledger, ddl: string): void {
+  dropStateRevisionTriggers(ledger.db);
+  ledger.db.exec(ddl);
+}
+
+function assertSameStateData(actual: BridgeState, expected: BridgeState): void {
+  assert.equal(actual.snapshot?.accountId, expected.snapshot?.accountId);
+  assert.ok(BigInt(actual.snapshot!.revision) >= BigInt(expected.snapshot!.revision));
+  assert.deepEqual({ ...actual, snapshot: expected.snapshot }, expected);
+}
 
 type Hex = `0x${string}`;
 const TOKEN = `0x${"11".repeat(20)}` as const;
@@ -98,7 +112,7 @@ test.each([false, true])("wrong-provider open rolls back simulated pending state
   const accountId = first.accountForSession(token, NOW)!;
   await first.activateWallet(accountId);
   const before = await first.transfer(accountId, { direction: "mb_to_wallet", amount: "1" }, "mode-reopen-key", NOW + 100);
-  if (legacySchema) first.db.exec("DROP TABLE ledger_mode; ALTER TABLE accounts DROP COLUMN owner_address; ALTER TABLE transfers DROP COLUMN token_address;");
+  if (legacySchema) emulateLegacySchema(first, "DROP TABLE ledger_mode; ALTER TABLE accounts DROP COLUMN owner_address; ALTER TABLE transfers DROP COLUMN token_address;");
   const transfers = first.db.prepare("SELECT * FROM transfers").all();
   const accounts = first.db.prepare("SELECT * FROM accounts").all();
   const schema = first.db.prepare("SELECT name,sql FROM sqlite_master WHERE type='table' ORDER BY name").all();
@@ -112,7 +126,7 @@ test.each([false, true])("wrong-provider open rolls back simulated pending state
     assert.deepEqual(persisted.prepare("SELECT name,sql FROM sqlite_master WHERE type='table' ORDER BY name").all(), schema, "failed mode validation must roll back schema changes too");
   } finally { persisted.close(); }
   const reopened = new Ledger(path, undefined, { reservationKeys: syntheticReservationKeys }); opened.push(reopened);
-  assert.deepEqual(reopened.state(accountId), before);
+  assertSameStateData(reopened.state(accountId), before);
   assert.equal(await reopened.reconcileAll(NOW + 3_000), 1);
   assert.equal(reopened.state(accountId).transactions[0].status, "confirmed");
   assert.equal(reopened.state(accountId).balances.walletAvailable, "1.00");
@@ -198,7 +212,7 @@ test("same-hash signed HTTP replay preserves known lifetime budget before and af
 test("indeterminate historical token refuses even signed HTTP replays without releasing its reservation", async () => {
   const f = fixture(); const { tx, signed } = await f.queued();
   f.ledger.db.prepare("DELETE FROM reservation_evidence WHERE transfer_id=?").run(tx.id);
-  f.ledger.db.exec("ALTER TABLE transfers DROP COLUMN token_address"); f.reopen(OTHER, true);
+  emulateLegacySchema(f.ledger, "ALTER TABLE transfers DROP COLUMN token_address"); f.reopen(OTHER, true);
   const post = httpFixture(f.ledger, f.session, NOW + 500);
   const response = await post(tx.id, "rpc", { jsonrpc: "2.0", id: 1, method: "eth_sendUserOperation", params: [rawOperation(), "0x5ff137d4b0fdcd49dca30c7cf57e578a026d2789"] });
   assert.equal((await response.json()).error.data.code, "HISTORICAL_TOKEN_UNKNOWN");
@@ -213,7 +227,7 @@ test.each(["missing", "tampered", "mismatch", "issuer"] as const)("legacy token 
   if (kind === "tampered") f.ledger.db.prepare("UPDATE reservation_evidence SET capture=replace(capture,?,?) WHERE transfer_id=?").run(TOKEN, OTHER, tx.id);
   if (kind === "mismatch") f.ledger.db.prepare("UPDATE transfers SET to_address=? WHERE id=?").run(OTHER, tx.id);
   if (kind === "issuer") f.ledger.db.prepare("UPDATE reservation_issuer SET key_id=?").run("0".repeat(64));
-  f.ledger.db.exec("ALTER TABLE transfers DROP COLUMN token_address");
+  emulateLegacySchema(f.ledger, "ALTER TABLE transfers DROP COLUMN token_address");
   f.reopen(OTHER, true);
   const calls = f.verify.mock.calls.length;
   await f.ledger.advance(f.id, NOW + 2_000_000);
@@ -227,7 +241,7 @@ test.each(["missing", "tampered", "mismatch", "issuer"] as const)("legacy token 
 
 test("migration recovers token from trusted matching capture with public key only; certificate matching pins it", async () => {
   const f = fixture(); const { tx } = await f.queued();
-  f.ledger.db.exec("ALTER TABLE transfers DROP COLUMN token_address"); f.reopen(OTHER, true);
+  emulateLegacySchema(f.ledger, "ALTER TABLE transfers DROP COLUMN token_address"); f.reopen(OTHER, true);
   assert.equal(f.ledger.db.prepare("SELECT token_address FROM transfers WHERE id=?").get(tx.id)!.token_address, TOKEN);
   assert.equal(f.ledger.reservations.read(f.id, tx.id)!.capture.context[7], TOKEN);
   f.ledger.db.prepare("UPDATE transfers SET token_address=? WHERE id=?").run(OTHER, tx.id);
@@ -323,7 +337,7 @@ test.each([false, true])("all unresolved candidates survive replacement, schema 
   const privateState = JSON.stringify(f.ledger.state(f.id));
   assert.ok(!privateState.includes(first) && !privateState.includes(second));
   assert.ok(!privateState.includes("candidateTxHistory"));
-  f.ledger.db.exec("ALTER TABLE transfers DROP COLUMN token_address");
+  emulateLegacySchema(f.ledger, "ALTER TABLE transfers DROP COLUMN token_address");
   f.reopen(OTHER, true);
   f.getReceipt.mockRejectedValue(new Error("history dropped"));
   f.verify.mockImplementation(async (_readers, expected) => expected.txHash === CANDIDATE
@@ -394,13 +408,13 @@ test.each(["signing", "queued", "treasury"] as const)("restoring authenticated i
     await f.ledger.advance(f.id, NOW + 500);
   } else tx = await f.awaiting();
   const before = f.ledger.db.prepare("SELECT created_at,submitted_at,broadcast_attempts FROM transfers WHERE id=?").get(tx.id)!;
-  f.ledger.db.exec("ALTER TABLE transfers DROP COLUMN token_address");
+  emulateLegacySchema(f.ledger, "ALTER TABLE transfers DROP COLUMN token_address");
   f.reopen(OTHER, false, true);
   await f.ledger.advance(f.id, NOW + 5_000);
   const blocked = f.ledger.state(f.id).transactions.find(t => t.id === tx.id)!;
   assert.equal(blocked.status, "unknown");
   assert.equal(blocked.signatureRequest, null);
-  f.ledger.db.exec("ALTER TABLE transfers DROP COLUMN broadcast_state");
+  emulateLegacySchema(f.ledger, "ALTER TABLE transfers DROP COLUMN broadcast_state");
   const sends = f.broadcast.mock.calls.length;
   f.reopen(OTHER, true);
   const restored = f.ledger.state(f.id).transactions.find(t => t.id === tx.id)!;
@@ -436,7 +450,7 @@ test.each(["signing", "queued", "treasury"] as const)("restoring authenticated i
 test.each([false, true])("key restoration preserves unsigned expiry and legacy ambiguity (legacy=%s)", async legacy => {
   const f = fixture(); const tx = await f.awaiting();
   if (legacy) f.ledger.db.prepare("UPDATE transfers SET simulation_id='legacy-ambiguous' WHERE id=?").run(tx.id);
-  f.ledger.db.exec("ALTER TABLE transfers DROP COLUMN token_address");
+  emulateLegacySchema(f.ledger, "ALTER TABLE transfers DROP COLUMN token_address");
   f.reopen(OTHER, false, true);
   f.reopen(OTHER, true);
   const state = await f.ledger.advance(f.id, NOW + 700_000);
@@ -645,7 +659,7 @@ test.each([false, true].flatMap(tokenMissing => [false, true].map(markerBackup =
   f.verify.mockResolvedValue({ status: "confirmed", blockNumber: 1n });
   for (let restart = 0; restart < 3; restart++) {
     f.reopen(OTHER, true);
-    assert.deepEqual(await f.ledger.advance(f.id, NOW + 1_000_000 + restart), held);
+    assertSameStateData(await f.ledger.advance(f.id, NOW + 1_000_000 + restart), held);
     assert.deepEqual(f.ledger.db.prepare("SELECT created_at,submitted_at,settles_at,broadcast_attempts,broadcast_budget_known,signed_payload FROM transfers WHERE id=?").get(tx.id), before);
   }
   assert.equal(f.verify.mock.calls.length, reads);
@@ -748,7 +762,7 @@ test.each((["mb_to_wallet", "wallet_to_mb"] as const).flatMap(direction =>
   for (let restart = 0; restart < 3; restart++) {
     if (restart === 0 && missingKey) f.reopen(OTHER, false, true);
     f.reopen(OTHER, true);
-    assert.deepEqual(await f.ledger.advance(f.id, NOW + 1_000_000 + restart), held);
+    assertSameStateData(await f.ledger.advance(f.id, NOW + 1_000_000 + restart), held);
     assert.deepEqual(f.ledger.db.prepare(`SELECT ${clocks} FROM transfers WHERE id=?`).get(tx.id), before);
   }
   assert.equal(f.verify.mock.calls.length, reads);
