@@ -101,6 +101,8 @@ test.each(["missing-code", "wrong-decimals"] as const)("real Sepolia validation 
   assert.equal(f.ledger.state(f.accountId).reconciliation.balanced, true);
 });
 
+// Three durable close/reopen cycles need an integration I/O budget on Windows.
+// This is a test deadline, not an application/RPC timeout; all state assertions remain.
 test.each(["primary", "secondary"] as const)("durably corroborated AA admission resumes through %s outage and ACK-only restarts without rereading the asset", async reader => {
   const f = fixture(); const { tx } = await f.queue();
   assert.equal(Number(f.ledger.db.prepare("SELECT token_contract_validated FROM transfers WHERE id=?").get(tx.id)!.token_contract_validated), 2);
@@ -119,7 +121,7 @@ test.each(["primary", "secondary"] as const)("durably corroborated AA admission 
   assert.equal(state.transactions.find(item => item.id === tx.id)!.settledAt, null);
   assert.equal(state.balances.walletReserved, "1.00");
   assert.equal(state.reconciliation.balanced, true);
-});
+}, 15_000);
 
 test.each(["outage", "missing-code", "wrong-decimals"] as const)("historical unvalidated AA checks the pinned asset before claim and persists successful provenance: %s", async kind => {
   const f = fixture(); const { tx, signed } = await f.queue();
