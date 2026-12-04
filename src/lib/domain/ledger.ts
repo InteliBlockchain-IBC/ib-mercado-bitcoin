@@ -1,4 +1,11 @@
 import { RESERVATION_EVIDENCE_COLUMNS, ReservationEvidenceStore, reservationState } from "./reservation-store.ts";
+import {
+  captureStateDigest,
+  dropStateRevisionTriggers,
+  installStateRevisionTriggers,
+  stateRevision,
+  STATE_REVISION_COLUMN,
+} from "./state-revision.ts";
 import { loadReservationKeys, type ReservationKeys } from "../server/reservation-key.ts";
 import { DatabaseSync } from "node:sqlite";
 import { EventEmitter } from "node:events";
@@ -219,12 +226,17 @@ export class Ledger {
     // Toda decisão de migração usa o mesmo snapshot protegido que executa o DDL.
     this.db.exec("BEGIN IMMEDIATE");
     try {
-      // accounts.owner_address é anulável e sem CHECK: ADD COLUMN basta.
+      // Migração e reparos não são escritas de runtime: gatilhos só voltam após o delta final.
+      dropStateRevisionTriggers(this.db);
       const accountColumns = new Set(
         (this.db.prepare("PRAGMA table_info(accounts)").all() as TableColumn[]).map(({ name }) => name),
       );
+      // accounts.owner_address é anulável e sem CHECK: ADD COLUMN basta.
       if (!accountColumns.has("owner_address")) {
         this.db.exec("ALTER TABLE accounts ADD COLUMN owner_address TEXT");
+      }
+      if (!accountColumns.has("state_revision")) {
+        this.db.exec(`ALTER TABLE accounts ADD COLUMN ${STATE_REVISION_COLUMN}`);
       }
 
       const transferColumns = this.db.prepare("PRAGMA table_info(transfers)").all() as TableColumn[];
@@ -283,6 +295,8 @@ export class Ledger {
           CREATE INDEX transfers_account_created ON transfers(account_id, created_at DESC);
         `);
       }
+      // Reparos rodam sem gatilhos; o delta observável decide uma única revisão por conta.
+      const beforeRepairs = captureStateDigest(this.db, TRANSFER_COLUMN_NAMES);
       this.bindDatabaseMode();
       for (const { name, columns: definition } of PRIVATE_TRANSFER_TABLES) {
         this.db.exec(`CREATE TABLE IF NOT EXISTS ${name} (${definition})`);
@@ -345,6 +359,14 @@ export class Ledger {
         }
         this.blockUnknownTokens();
       }
+      const afterRepairs = captureStateDigest(this.db, TRANSFER_COLUMN_NAMES);
+      const rebuiltPublishedSchema = accountColumns.has("state_revision") && !upToDate;
+      for (const [accountId, digest] of afterRepairs) {
+        if (!rebuiltPublishedSchema && beforeRepairs.get(accountId) === digest) continue;
+        this.statement("UPDATE accounts SET state_revision = state_revision + 1 WHERE id = ?").run(accountId);
+      }
+      // Depois do rebuild e dos reparos: migração não é escrita de runtime.
+      installStateRevisionTriggers(this.db, TRANSFER_COLUMN_NAMES);
       this.db.exec("COMMIT");
     } catch (error) {
       this.db.exec("ROLLBACK");
@@ -425,6 +447,8 @@ export class Ledger {
     return {
       mode: this.provider.mode,
       privyAppId: this.privyAppId,
+      sessionId: null,
+      snapshot: { accountId, revision: stateRevision(account.state_revision) },
       network: { name: "Sepolia", chainId: SEPOLIA_CHAIN_ID, connectedChainId: Number(account.connected_chain) },
       user: { email: String(account.email) },
       wallet: this.walletState(account),
@@ -937,7 +961,7 @@ export class Ledger {
       this.statement("DELETE FROM transfers WHERE account_id = ?").run(accountId);
       this.statement(`UPDATE accounts SET wallet_address = NULL, owner_address = NULL, connected_chain = 11155111,
         custodial_cents = ?, wallet_cents = 0, custodial_reserved = 0, wallet_reserved = 0,
-        custodial_remainder = 0, wallet_remainder = 0, initial_micros = ? WHERE id = ?`)
+        custodial_remainder = 0, wallet_remainder = 0, initial_micros = ?, state_revision = state_revision + 1 WHERE id = ?`)
         .run(INITIAL_CENTS, INITIAL_CENTS * MICROS_PER_CENT, accountId);
       return this.state(accountId);
     });
@@ -1010,6 +1034,8 @@ export function anonymousState(mode: ProviderMode = "simulated", privyAppId: str
   return {
     mode,
     privyAppId: mode === "privy" ? privyAppId : null,
+    sessionId: null,
+    snapshot: null,
     network: { name: "Sepolia", chainId: SEPOLIA_CHAIN_ID, connectedChainId: SEPOLIA_CHAIN_ID },
     user: null,
     wallet: { active: false, address: null, ownerAddress: null, simulated: mode === "simulated", smartAccount: null },

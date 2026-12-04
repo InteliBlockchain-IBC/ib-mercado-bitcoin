@@ -20,6 +20,8 @@ const typescript = [
   'src/lib/domain/reservation-*.ts', 'src/lib/domain/ledger.ts',
   'src/lib/server/reservation-*.ts', 'src/lib/server/proof-worker.ts', 'src/lib/server/snapshot-proof.ts',
   'src/lib/client/reservation-proof-view.ts', 'src/hooks/use-reservation-proof.ts',
+  'src/lib/domain/state-revision.ts', 'src/lib/server/session-context.ts', 'src/lib/client/bridge-state-order.ts',
+  'src/hooks/use-bridge-state.ts', 'src/hooks/use-live-updates.ts', 'src/hooks/use-privy-flow.ts', 'src/hooks/use-login-flow.ts',
   'src/components/security/reservation-proof-panel.tsx', 'src/components/activity/activity-history.tsx',
   'src/components/activity/transaction-detail.tsx', 'src/components/activity/transaction-list.tsx',
   'src/components/views/overview-view.tsx', 'src/components/views/transfers-view.tsx',
@@ -28,7 +30,8 @@ const typescript = [
 ];
 const javascript = [
   'experiments/private-reservation/lib/*.mjs', 'experiments/private-reservation/scripts/*.mjs',
-  'experiments/private-ledger-snapshot/lib/runtime.mjs', 'experiments/private-ledger-snapshot/lib/demo.mjs',
+  'experiments/private-ledger-snapshot/lib/runtime.mjs', 'experiments/private-ledger-snapshot/lib/verification-error.mjs',
+  'experiments/private-ledger-snapshot/lib/demo.mjs',
   'scripts/security/reservation-key.mjs',
 ];
 

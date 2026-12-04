@@ -60,6 +60,7 @@ test('portable verifier works from a minimal public-only CRLF distribution in a 
     'experiments/private-reservation/circuit/Nargo.toml',
     'experiments/private-reservation/circuit/src/main.nr',
     'experiments/private-ledger-snapshot/lib/runtime.mjs',
+    'experiments/private-ledger-snapshot/lib/verification-error.mjs',
     'experiments/private-ledger-snapshot/package.json',
     'experiments/private-ledger-snapshot/package-lock.json',
     'src/lib/domain/reservation-certificate.ts',

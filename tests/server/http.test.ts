@@ -105,7 +105,8 @@ test("rotas no modo privy: simulação desativada, activate recusado, appId púb
     assert.equal(legacy.json.error.code, "INVALID_USER_OP_HASH");
     const unauthenticated = await call("/api/transfers/unknown-id/submission", { userOpHash: `0x${"1".repeat(64)}` });
     assert.equal(unauthenticated.status, 401);
-    assert.equal((await call("/api/wallet/link", { privyAccessToken: 1 }, cookie)).json.error.code, "INVALID_PRIVY_TOKEN");
+    const sessionId = (await call("/api/state", undefined, cookie)).json.sessionId;
+    assert.equal((await call("/api/wallet/link", { privyAccessToken: 1, expectedSessionId: sessionId }, cookie)).json.error.code, "INVALID_PRIVY_TOKEN");
   });
 }, 60_000);
 

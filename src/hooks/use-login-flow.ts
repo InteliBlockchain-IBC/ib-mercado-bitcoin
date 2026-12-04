@@ -30,6 +30,7 @@ export function useLoginFlow({ perform, controllers, setBusy, setError, setNotic
         body: JSON.stringify({ email }),
         signal: controller.signal,
       });
+      if (controller.signal.aborted) return;
       setLoginStep("code"); setNotice("Código de demonstração pronto. Nenhum e-mail é enviado neste ambiente.");
     } catch (err) {
       if (!controller.signal.aborted) setError(err instanceof Error ? err.message : "Não foi possível preparar o acesso.");

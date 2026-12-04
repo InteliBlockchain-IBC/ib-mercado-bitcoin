@@ -1,4 +1,5 @@
 import type { Ledger } from "../domain/ledger.ts";
+import { sessionState } from "./session-context.ts";
 
 /** Intervalo do comentário de keep-alive; mantém proxies e o navegador com a conexão aberta. */
 export const SSE_HEARTBEAT_MS = 15_000;
@@ -48,7 +49,7 @@ export function stateEventStream(
         const current = sessionAccount();
         if (current === null || current !== accountId) { close(); return; }
         let json: string;
-        try { json = JSON.stringify(ledger.state(current)); } catch { close(); return; }
+        try { json = JSON.stringify(sessionState(ledger.state(current), token)); } catch { close(); return; }
         if (json === last) return;
         last = json;
         send(`event: state\ndata: ${json}\n\n`);

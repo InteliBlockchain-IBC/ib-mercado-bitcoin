@@ -15,6 +15,10 @@ A base usa a mesma origem para interface e API: `http://127.0.0.1:3000`. Os tipo
 
 O login exige chamar `request-code` antes, para o mesmo e-mail. O desafio expira em dez minutos e é consumido no login; solicite outro para um novo login. A sessão dura 24 horas. O cookie `mb_demo_session` é mantido pelo navegador; em um cliente HTTP, preserve os cookies entre as chamadas. A autenticação acima permite exercitar a jornada; não comprova a posse do endereço de e-mail.
 
+Os snapshots HTTP e SSE autenticados incluem `sessionId`, uma referência opaca que não autentica requisições, e `snapshot: { accountId, revision }`. A revisão é uma string decimal monotônica persistida por conta; leituras não a incrementam, e reset não a zera. Clientes devem descartar revisões anteriores para a mesma conta e sessão, sem comparar revisões entre contas. Estado anônimo tem ambos os campos nulos.
+
+A interface revalida a sessão após erro do SSE e ao retomar a janela, além de consultas periódicas mesmo sem operações pendentes. Logout, troca de sessão e reset invalidam as continuações assíncronas e os comprovantes mantidos na aba. Uma indisponibilidade de rede não é tratada como logout.
+
 ## Carteira e transferências
 
 | Método e rota | Corpo JSON | Resultado |
@@ -119,7 +123,7 @@ Antes de `awaiting_user_signature`, os dois leitores precisam corroborar chain I
 
 | Método e rota | Corpo JSON | Resultado |
 | --- | --- | --- |
-| `POST /api/wallet/link` | `{"privyAccessToken":"<token do SDK Privy>"}` | O servidor valida a identidade Privy, obtém a EOA embedded, deriva a smart account pela factory e grava ambas. Não aceita endereço do cliente. No simulado: `409 PRIVY_DISABLED`. |
+| `POST /api/wallet/link` | `{"privyAccessToken":"<token do SDK Privy>","expectedSessionId":"<sessionId capturado antes do login/token Privy>"}` | Exige a mesma sessão do início da intenção (`409 SESSION_CHANGED` se divergente). O servidor valida a identidade Privy, obtém a EOA embedded, deriva a smart account e revalida a sessão antes de gravar ambas. Não aceita endereço do cliente. No simulado: `409 PRIVY_DISABLED`. |
 | `POST /api/transfers` | `{"direction":"mb_to_wallet","amount":"12.50"}` | Exige `Idempotency-Key` e wallet vinculada; recusa `outcome`. MB → wallet prepara e persiste a transação assinada antes do envio pelo worker. Wallet → MB retorna `awaiting_user_signature` com `signatureRequest`. |
 | `POST /api/transfers/{id}/rpc` | JSON-RPC `eth_sendUserOperation` | Valida e registra a operação assinada e devolve seu hash. O worker transmite e observa. |
 | `POST /api/transfers/{id}/submission` | `{"userOpHash":"0x…64 hex"}` | Recupera o hash de uma operação legada. Repetir um hash já associado é idempotente. |
