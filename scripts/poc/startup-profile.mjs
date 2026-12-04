@@ -1,9 +1,13 @@
 import { openSync, fstatSync, readFileSync, closeSync } from "node:fs";
-import { isAbsolute } from "node:path";
+import { isAbsolute, parse, sep } from "node:path";
 
 const invalid = () => new Error("Perfil de startup inválido ou indisponível.");
 const fields = ["schema", "mode", "databasePath", "ledgerId", "rpcUrl", "confirmationRpcUrl", "tokenAddress", "treasuryAddress"];
 const address = /^0x[0-9a-fA-F]{40}$/;
+function fullyQualifiedPath(value) {
+  // Windows \path and /path are rooted but still depend on the current drive.
+  return isAbsolute(value) && (sep !== "\\" || parse(value).root.length > 1);
+}
 function rpcOrigin(value) {
   if (typeof value !== "string" || value !== value.trim()) throw invalid();
   const url = new URL(value);
@@ -15,14 +19,14 @@ function rpcOrigin(value) {
 export function readStartupProfile(absolutePath) {
   let fd;
   try {
-    if (typeof absolutePath !== "string" || !isAbsolute(absolutePath)) throw invalid();
+    if (typeof absolutePath !== "string" || !fullyQualifiedPath(absolutePath)) throw invalid();
     fd = openSync(absolutePath, "r");
     const stat = fstatSync(fd);
     if (!stat.isFile() || stat.size > 16384) throw invalid();
     const profile = JSON.parse(readFileSync(fd, "utf8").replace(/^\uFEFF/, ""));
     if (!profile || Array.isArray(profile) || typeof profile !== "object" || Object.keys(profile).length !== fields.length || fields.some(key => !Object.hasOwn(profile, key))) throw invalid();
     if (profile.schema !== "mbwb.poc.startup-profile.v1" || !["development", "production", "test"].includes(profile.mode)) throw invalid();
-    if (typeof profile.databasePath !== "string" || !isAbsolute(profile.databasePath) || profile.databasePath.includes("\0") || profile.databasePath !== profile.databasePath.trim()) throw invalid();
+    if (typeof profile.databasePath !== "string" || !fullyQualifiedPath(profile.databasePath) || profile.databasePath.includes("\0") || profile.databasePath !== profile.databasePath.trim()) throw invalid();
     if (typeof profile.ledgerId !== "string" || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(profile.ledgerId)) throw invalid();
     if (rpcOrigin(profile.rpcUrl) === rpcOrigin(profile.confirmationRpcUrl)) throw invalid();
     for (const key of ["tokenAddress", "treasuryAddress"]) {

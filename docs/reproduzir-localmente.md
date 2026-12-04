@@ -161,6 +161,8 @@ Produção exige perfil `mode=production`: use os mesmos `preflight` e `diagnose
 
 No PowerShell, defina `$PROFILE = "C:\Pasta pessoal\startup.json"` e use `npm.cmd run poc:profile -- --profile "$PROFILE" -- preflight`, depois `diagnose` e `dev` (ou `build` e `start` em produção). Caminhos com espaços e JSON CRLF são aceitos; o arquivo deve usar caminhos absolutos nativos da máquina.
 
+No Windows, tanto `$PROFILE` quanto `databasePath` exigem caminho **fully qualified**, com drive explícito (`C:\Pasta pessoal\...`, também aceitando `C:/...`) ou UNC (`\\servidor\share\...`). `\demo\...`, `/demo/...` e `C:demo\...` dependem do drive/diretório atual e são rejeitados antes de abrir o seletor correspondente. POSIX continua aceitando seus caminhos absolutos nativos.
+
 O wrapper verifica arquivo, identidade e binding existentes somente leitura **antes** de iniciar o filho. Fixa `NODE_ENV`, `WALLET_PROVIDER=privy`, `MB_DATABASE_PATH`, ambos RPCs, token e tesouraria antes do Next. Esses campos vencem shell e arquivos `.env`; demais variáveis seguem a precedência oficial Next shell > `.env.<modo>.local` > `.env.local` > `.env.<modo>` > `.env` (`test` ignora `.env.local`). Não há descoberta de servidor ativo nem alvo implícito. Se perdeu o perfil original, pare e relance com um perfil explicitamente preservado. O simulado continua usando `npm run dev` normalmente.
 
 ### 3.3 ETH Sepolia para a tesouraria
