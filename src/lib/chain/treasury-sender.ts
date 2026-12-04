@@ -1,9 +1,14 @@
 import { isAddress } from "viem";
 import { mockUsdcAbi } from "./mock-usdc.ts";
 
+export interface PreparedTreasuryTransfer {
+  txHash: `0x${string}`;
+  signedPayload?: `0x${string}`;
+}
+
 export interface TreasurySender {
   address: `0x${string}`;
-  prepareTransfer(to: `0x${string}`, units: bigint): Promise<{ txHash: `0x${string}`; signedPayload?: `0x${string}` }>;
+  prepareTransfer(to: `0x${string}`, units: bigint, token?: `0x${string}`): Promise<PreparedTreasuryTransfer>;
 }
 
 /** Interface mínima de wallet client necessária (um viem WalletClient é adaptado em clients.ts). */
@@ -14,7 +19,7 @@ export interface TreasuryWalletClient {
     abi: typeof mockUsdcAbi;
     functionName: "transfer";
     args: readonly [`0x${string}`, bigint];
-  }): ReturnType<TreasurySender["prepareTransfer"]>;
+  }): Promise<PreparedTreasuryTransfer>;
 }
 
 export function createTreasurySender(opts: {
@@ -32,7 +37,10 @@ export function createTreasurySender(opts: {
 
   return {
     address: account.address,
-    async prepareTransfer(to, units) {
+    async prepareTransfer(to, units, operationToken = token) {
+      if (!isAddress(operationToken, { strict: false }) || /^0x0{40}$/i.test(operationToken)) {
+        throw new Error("Endereço do token inválido.");
+      }
       if (!isAddress(to, { strict: false })) {
         throw new Error("Endereço de destino inválido.");
       }
@@ -40,7 +48,7 @@ export function createTreasurySender(opts: {
         throw new Error("Quantidade de unidades deve ser um bigint positivo.");
       }
       return walletClient.signTransfer({
-        address: token,
+        address: operationToken,
         abi: mockUsdcAbi,
         functionName: "transfer",
         args: [to, units],

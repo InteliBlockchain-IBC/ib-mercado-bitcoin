@@ -80,14 +80,14 @@ export interface UserOperationReceiptLike {
   receipt: { transactionHash: Hex; blockNumber: bigint };
 }
 
-/** Leitura de receipts de UserOperation no bundler; `null` quando ainda não incluída. */
+/** Bundler discovery exposes only the raw transaction locator, not receipt evidence. */
 export interface UserOperationReader {
-  getUserOperationReceipt(userOpHash: Hex): Promise<UserOperationReceiptLike | null>;
+  getUserOperationReceipt(userOpHash: Hex): Promise<{ receipt: { transactionHash: Hex } } | null>;
 }
 
-/** Adapta um bundler client do viem: `UserOperationReceiptNotFoundError` vira `null`. */
+/** Adapts a raw bundler lookup; a missing receipt (or viem not-found) becomes null. */
 export function createUserOperationReader(bundler: {
-  getUserOperationReceipt(args: { hash: Hex }): Promise<UserOperationReceiptLike>;
+  getUserOperationReceipt(args: { hash: Hex }): Promise<{ receipt: { transactionHash: Hex } } | null>;
 }): UserOperationReader {
   return {
     async getUserOperationReceipt(userOpHash) {

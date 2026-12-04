@@ -1,6 +1,6 @@
-// Integração Sepolia SOMENTE LEITURA: consulta a rede real (Alchemy + Pimlico), não envia transações
-// e não gasta gas. Pulada quando ALCHEMY_RPC_URL, PIMLICO_API_KEY, MOCK_USDC_ADDRESS ou
-// TREASURY_ADDRESS estão ausentes. Uso: npm run test:integration
+// Integração Sepolia SOMENTE LEITURA: consulta dois RPCs e o bundler, sem enviar transações.
+// Pulada quando as variáveis de READ_ENV estão ausentes. Exige fontes independentes
+// e uma transferência histórica canônica abaixo do menor safe head, sem exigir tips idênticos.
 import { beforeAll, describe, expect, test } from "vitest";
 import { erc20Abi, getAddress, isAddressEqual, type PublicClient } from "viem";
 import { toCoinbaseSmartAccount } from "viem/account-abstraction";
@@ -10,6 +10,7 @@ import {
   ENTRY_POINT_V06,
   pimlicoBundlerUrl,
   readRpcUpstreams,
+  readConfirmationRpcConfig,
   verifyTransfer,
   deriveSmartAccountAddress,
   type ExpectedTransfer,
@@ -20,18 +21,25 @@ import { env, findTreasuryTransfer, missingEnv, READ_ENV, sepoliaPublicClient, t
 
 type Hex = `0x${string}`;
 const SEPOLIA_CHAIN_ID = 11_155_111;
+const explicitlyEnabled = process.env.POC_INTEGRATION_READ === "1" || process.env.POC_INTEGRATION_WRITE === "1";
 const missing = missingEnv(READ_ENV);
+if (explicitlyEnabled && missing.length > 0) throw new Error(`Configuração de integração ausente: ${missing.join(", ")}`);
+if (explicitlyEnabled || missing.length === 0) readConfirmationRpcConfig(process.env);
 if (missing.length > 0) console.warn(`[integração] suíte somente leitura pulada; ausentes: ${missing.join(", ")}`);
 
 const randomAddress = (): Hex => privateKeyToAccount(generatePrivateKey()).address;
 
 describe.skipIf(missing.length > 0)("Sepolia (somente leitura)", () => {
   let client: PublicClient;
+  let confirmationClient: PublicClient;
+  let readers: readonly [ReceiptReader, ReceiptReader];
   let token: Hex;
   let treasury: Hex;
 
   beforeAll(() => {
     client = sepoliaPublicClient();
+    confirmationClient = sepoliaPublicClient("CONFIRMATION_RPC_URL");
+    readers = [client as unknown as ReceiptReader, confirmationClient as unknown as ReceiptReader];
     token = getAddress(env("MOCK_USDC_ADDRESS"));
     treasury = getAddress(env("TREASURY_ADDRESS"));
   });
@@ -90,7 +98,37 @@ describe.skipIf(missing.length > 0)("Sepolia (somente leitura)", () => {
     let historical: HistoricalTransfer | null = null;
 
     beforeAll(async () => {
-      historical = await findTreasuryTransfer(client, token, treasury);
+      const [primarySafe, confirmationSafe] = await Promise.all([
+        client.getBlock({ blockTag: "safe" }),
+        confirmationClient.getBlock({ blockTag: "safe" }),
+      ]);
+      const commonSafeNumber = primarySafe.number < confirmationSafe.number ? primarySafe.number : confirmationSafe.number;
+      const [primaryTip, confirmationTip, primaryCheckpoint, confirmationCheckpoint] = await Promise.all([
+        client.getBlock({ blockNumber: primarySafe.number }),
+        confirmationClient.getBlock({ blockNumber: confirmationSafe.number }),
+        client.getBlock({ blockNumber: commonSafeNumber }),
+        confirmationClient.getBlock({ blockNumber: commonSafeNumber }),
+      ]);
+      expect(primaryTip.number).toBe(primarySafe.number);
+      expect(primaryTip.hash).toBe(primarySafe.hash);
+      expect(confirmationTip.number).toBe(confirmationSafe.number);
+      expect(confirmationTip.hash).toBe(confirmationSafe.hash);
+      expect(primaryCheckpoint.number).toBe(commonSafeNumber);
+      expect(confirmationCheckpoint.number).toBe(commonSafeNumber);
+      expect(primaryCheckpoint.hash).toMatch(/^0x[0-9a-f]{64}$/i);
+      expect(confirmationCheckpoint.hash).toBe(primaryCheckpoint.hash);
+      historical = await findTreasuryTransfer(client, token, treasury, { throughBlock: commonSafeNumber });
+      if (historical) {
+        expect(historical.blockNumber <= commonSafeNumber).toBe(true);
+        const canonicalBlocks = await Promise.all([
+          client.getBlock({ blockNumber: historical.blockNumber }),
+          confirmationClient.getBlock({ blockNumber: historical.blockNumber }),
+        ]);
+        for (const block of canonicalBlocks) {
+          expect(block.number).toBe(historical.blockNumber);
+          expect(block.hash).toBe(historical.blockHash);
+        }
+      }
     });
 
     const expectedFor = (h: HistoricalTransfer, patch: Partial<ExpectedTransfer> = {}): ExpectedTransfer => ({
@@ -105,31 +143,31 @@ describe.skipIf(missing.length > 0)("Sepolia (somente leitura)", () => {
 
     test("confirma o Transfer exato da tesouraria", async (ctx) => {
       if (!historical) return ctx.skip("nenhum Transfer da tesouraria encontrado (faça uma transferência MB → wallet antes)");
-      const result = await verifyTransfer(client as unknown as ReceiptReader, expectedFor(historical));
+      const result = await verifyTransfer(readers, expectedFor(historical));
       expect(result).toEqual({ status: "confirmed", blockNumber: historical.blockNumber });
     });
 
     test("mantém pendente com valor divergente", async (ctx) => {
       if (!historical) return ctx.skip("nenhum Transfer da tesouraria encontrado");
-      const result = await verifyTransfer(client as unknown as ReceiptReader, expectedFor(historical, { units: historical.value + 1n }));
+      const result = await verifyTransfer(readers, expectedFor(historical, { units: historical.value + 1n }));
       expect(result.status).toBe("pending");
     });
 
     test("mantém pendente com destinatário divergente", async (ctx) => {
       if (!historical) return ctx.skip("nenhum Transfer da tesouraria encontrado");
-      const result = await verifyTransfer(client as unknown as ReceiptReader, expectedFor(historical, { to: randomAddress() }));
+      const result = await verifyTransfer(readers, expectedFor(historical, { to: randomAddress() }));
       expect(result.status).toBe("pending");
     });
 
     test("mantém pendente quando a rede esperada é outra", async (ctx) => {
       if (!historical) return ctx.skip("nenhum Transfer da tesouraria encontrado");
-      const result = await verifyTransfer(client as unknown as ReceiptReader, expectedFor(historical, { chainId: 1 }));
+      const result = await verifyTransfer(readers, expectedFor(historical, { chainId: 1 }));
       expect(result.status).toBe("pending");
     });
 
     test("fica pending para um hash inexistente", async () => {
       const txHash = generatePrivateKey(); // 32 bytes aleatórios
-      const result = await verifyTransfer(client as unknown as ReceiptReader, {
+      const result = await verifyTransfer(readers, {
         txHash,
         token,
         from: treasury,

@@ -30,9 +30,11 @@ Os testes mínimos devem cobrir saldo insuficiente, valor inválido, truncamento
 
 ## Antes de conectar Sepolia
 
-Validar no servidor a sessão real e sua associação ao endereço. Permitir apenas `chainId = 11155111`, contrato Mock USDC configurado e os endereços previstos para aquela conta. Antes de aceitar o ambiente, verificar bytecode do token e `decimals() === 6`. Não confiar apenas no hash informado pelo navegador.
+Validar no servidor a sessão real e sua associação ao endereço. Permitir apenas `chainId = 11155111`, contrato Mock USDC configurado e endereços previstos para aquela conta. Antes da assinatura AA, os dois leitores corroboram chain ID, bytecode e `decimals() === 6` do token fixado. Só essa validação grava proveniência privada reutilizável. Atestações antigas baseadas apenas no primário exigem revalidação; a proveniência corroborada dispensa leituras redundantes em uma retransmissão. Sem ela, o preflight valida nos dois antes do claim, que persiste o resultado. Falha não consome tentativa nem envia. A tesouraria mantém política própria. Não confiar apenas no hash informado pelo navegador.
 
-Para um crédito, verificar recibo bem-sucedido e evento `Transfer` do contrato correto, com destinatário, remetente e valor esperados. Definir política de confirmações, reversões e expiração com a equipe. A janela de observação não deve apagar a evidência de um envio que possa confirmar mais tarde.
+Confirmação e falha atribuída exigem concordância semântica dos dois leitores sobre chain ID, transação, receipt e eventos. Tipos hex equivalentes (`0x2`/`0x02`) são decodificados por valor; malformação, conflito e ausência de evidência obrigatória não são aceitos. Cada cabeça `safe` deve ser coerente. O checkpoint comum é `min(safeA.number, safeB.number)`, com hash canônico corroborado nos dois; receipt canônico em ambos e não posterior ao checkpoint. Status desconhecido, divergência ou indisponibilidade mantém `pending`. Pode levar minutos, sem bypass.
+
+As URLs exigem HTTPS e origens normalizadas distintas: case, ponto final DNS, porta 443, credenciais e caminhos não geram independência. `preflight:poc` aplica offline o mesmo validador do runtime, incluindo segundo RPC explícito e chave/endereço. `diagnose:sepolia` consulta Sepolia, suporte `safe`, cabeça canônica por número e checkpoint comum em ambos, além de token/saldos/EntryPoint. É somente leitura, não envia nem imprime endpoints/chaves; não autentica Privy ou garante liquidação futura. O operador seleciona provedores operacionalmente independentes: conluio ou erro comum segue como limite; dois RPCs não equivalem a nó próprio verificado.
 
 Um identificador local não tem prova on-chain. No simulador, `hash` e `explorerUrl` ficam nulos; `simulationId` identifica a operação fictícia. Depois da integração real, construir o link somente para a rede Sepolia e para hashes verificados.
 
@@ -55,9 +57,28 @@ Na confirmação, validar simultaneamente rede, contrato, sucesso do receipt, as
 
 ### Limitações conhecidas (reconciliação manual)
 
-Uma operação sem recibo pode permanecer em `unknown` com a reserva mantida. Verifique a rede antes de qualquer ajuste manual. Em bancos Privy antigos, operações abertas sem hash também podem exigir conciliação. UserOperations `wallet_to_mb` assinadas no browser são retransmitidas no máximo três vezes; após o limite, o payload é removido, a reserva continua em `unknown` e a observação passa para uma cadência reduzida.
+Uma operação sem evidência suficiente pode permanecer em `unknown` com reserva mantida. Diferencie:
 
-No fluxo AA, o hash da transação do bundle vem inicialmente do bundler e só é persistido após uma conclusão independente. Um revert dessa transação, sozinho, não prova que ela continha a UserOperation reservada. Destino, calldata, identidades ou eventos divergentes permanecem indeterminados, com a reserva mantida; um `UserOperationEvent` alvo exato com `success: false`, dentro de uma chamada direta `handleOps` suportada, é a exceção terminal apenas para reservas duráveis vinculadas pelo payload assinado. Metadados ou logs fornecidos apenas pelo bundler não confirmam nem estornam. Um RPC malicioso com evidência inteiramente coerente permanece um limite arquitetural de confiança.
+| Situação | Efeito financeiro |
+| --- | --- |
+| Erro de preparação comprovadamente pré-envio ou preparação durável interrompida em `processing`, sem bytes/hash, por `POC_OBSERVATION_TIMEOUT_MS` desde a criação | `failed`, estorno único. `processing` é preparação, não transmissão. |
+| Assinatura ainda não recebida em espera durável pré-envio por `POC_SIGNATURE_TIMEOUT_MS` | `failed`, estorno único; recusar no popup não encerra sozinho a operação. |
+| Payload/hash assinados persistidos em fila (`queued`) | Reserva mantida; não é preparação interrompida nem espera de assinatura. `submitted` não prova envio. |
+| Claim (`attempted`), ACK validado (`acknowledged`), broadcast possivelmente realizado ou receipt inconclusivo | Reserva retida; claim/ACK não provam propagação/inclusão. Observação vencida por `POC_OBSERVATION_TIMEOUT_MS` desde `submittedAt` (ou criação histórica) mantém `unknown`, sem estorno por tempo. |
+| Limite AA vitalício alcançado | Bytes removidos, reserva mantida; apenas observação, com próximo intervalo de `POC_OBSERVATION_TIMEOUT_MS`, não um novo orçamento. |
+| Falha on-chain atribuída à reserva e finalizada nos dois RPCs | `failed`, estorno único; `broadcastState: observed`, não aplicável a expiração pré-envio. |
+| Legado ambíguo, token indeterminado ou falha AA sem vínculo durável suficiente | Manual, reserva retida mesmo sem hash; configuração atual não prova segurança. Proveniência de broadcast histórica pode ser nula. |
+| `timeout` escolhido no simulador | `failed` com estorno fictício; não representa blockchain nem usa timeout de observação para decidir falha real. |
+
+O token fica fixado na reserva, usado em assinatura, preparação, broadcast, observação e autenticação da captura. A migração só o recupera de evidência autenticada correspondente. Se as chaves originais do emissor estiverem temporariamente indisponíveis, restaure-as preservando binding e SQLite: a recuperação autenticada retoma a fase elegível e payloads retidos, preservando relógios e proveniência, sem reiniciar orçamento ou reviver envio legado. Token irrecuperável permanece manual, sem liquidação, estorno ou transmissão automática.
+
+A recuperação usa a fase salva quando disponível, sem substituir binding, token, relógios ou banco. Um bloqueio predecessor na sentinela só retoma observação com motivo histórico explícito, token autenticado e hash durável específico da direção, mesmo se o token já foi recuperado anteriormente. Sem fase/motivo comprovados, inclusive motivo `NULL`, permanece manual. A falta temporária de chave não apaga essa decisão nem permite que backup antigo a reverta. Ambiguidade e falha legada sem atribuição continuam manuais.
+
+`preflightBroadcast` somente leitura precede o claim; erros de configuração/dependência/token não gastam tentativa. O orçamento AA é de **três tentativas totais vitalícias por payload**, reivindicadas atomicamente antes do primeiro efeito externo. Reinício/ACK não zeram contador nem apagam payload; erro de receipt não impede tentativa ainda elegível. No limite, bytes removidos e observação em `unknown` com backoff de `POC_OBSERVATION_TIMEOUT_MS`. Legado sem contador conhecido não retransmite; tesouraria tem política separada.
+
+Candidato atual e histórico de candidatos inconclusivos são privados e persistentes. Substituir a dica atual não perde hashes antigos ainda potencialmente válidos; todos são observados antes de depender do bundler, inclusive após reinício/migração. Não integram API/UI. Só decisão terminal verificada publica `tx_hash`. Revert genérico de bundle não atribui falha; metadados/ACK não confirmam nem estornam. `handleOps` completo e canônico deve corresponder a todas as operações/eventos ordenados, com segmento alvo exato. Falha AA só estorna reserva com vínculo durável suficiente; token indeterminado continua manual.
+
+A observação verifica primeiro candidatos privados retidos, sem depender de resposta do lookup ao bundler para liquidar evidência terminal. Se forem inconclusivos, consulta o bundler: extrai o hash bruto sem formatar campos acessórios e o persiste antes de verificar a nova dica. Erro de gravação propaga; dica nunca capturada não é recuperável por essa política. Até evidência comum `safe`, `submitted`/`unknown` mantêm reserva, sem crédito ou `settledAt`; o saldo externo já pode refletir mineração.
 
 ## Prova privada de snapshot
 
@@ -77,8 +98,17 @@ ZK permite verificar essas regras sem conhecer a distribuição dos saldos. Um c
 
 Esta prova não atesta identidade, atualidade, solvência, reservas externas, autenticidade ou completude do histórico. O total fixo não pode ser anunciado como patrimônio ou passivo do Mercado Bitcoin. Um banco adulterado pode conter outros números que satisfaçam as mesmas regras. Recompilar ou trocar a chave exige revisar os pins; aceitar automaticamente os hashes enviados pelo produtor anularia esse controle. A toolchain usa CRS e depende de suas hipóteses criptográficas e de distribuição; o experimento não teve auditoria criptográfica independente.
 
+## Comprovante privado da reserva
+
+A assinatura autentica a captura perante uma chave pública previamente confiada; os commitments protegem a integridade dos dados públicos. A prova ZK verifica a relação privada do circuito: saldo disponível suficiente, passagem exata do valor para a reserva e preservação dos demais compartimentos. O verificador independente exige também o vínculo à referência `expected` recebida por canal confiado antes do certificado, incluindo o contexto da operação. Uma chave ou referência recebida apenas junto do certificado não estabelece confiança.
+
+Isso não prova solvência, reservas bancárias, completude de passivos ou histórico, liquidação/lastro on-chain, identidade econômica, honestidade do servidor antes de assinar ou auditoria formal. Um emissor que controla a chave pode assinar estados fictícios contabilmente coerentes. O comprovante permanece uma atestação histórica da reserva, mesmo que a transferência falhe depois, e não reconstrói capturas ausentes.
+
+Os pins de compatibilidade AppKit são uma restrição explícita de manutenção da integração Privy. Atualizações precisam revisar resolução de dependências e validar autenticação/assinatura; uma auditoria automatizada sem achados não é auditoria formal nem promessa permanente de segurança.
+
+
 ## Persistência local
 
 O banco contém dados de demonstração e fica fora do controle de versão. Reiniciar o servidor preserva os dados. Redefinir a demonstração apaga as operações da conta autenticada, restaura os saldos e desativa sua carteira; a sessão permanece ativa. O controle de reset deve informar esse efeito. SQLite local atende desenvolvimento em uma única instância. Para execução distribuída, substituir por armazenamento compartilhado com transações e restrições equivalentes.
 
-Autenticação de produção, limitação geral de tentativas, envio de e-mail, recuperação de carteira, KYC/AML e auditoria formal não fazem parte desta base. O limite específico de três retransmissões de uma UserOperation não substitui esses controles. O TAP também exclui várias dessas entregas; elas não devem ser anunciadas como implementadas.
+Autenticação de produção, limitação geral de tentativas, envio de e-mail, recuperação de carteira, KYC/AML e auditoria formal não fazem parte desta base. O limite específico de três tentativas totais de broadcast AA não substitui esses controles. O TAP também exclui várias dessas entregas; elas não devem ser anunciadas como implementadas.

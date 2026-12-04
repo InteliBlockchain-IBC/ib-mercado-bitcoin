@@ -1,13 +1,12 @@
 // Utilitários da suíte de integração Sepolia (rede real). Nunca imprime valores de variáveis:
-// ALCHEMY_RPC_URL e a URL do Pimlico embutem chaves de API.
-import { createPublicClient, custom, decodeEventLog, http, isAddressEqual, parseAbiItem, type PublicClient } from "viem";
-import { sepolia } from "viem/chains";
-import { mockUsdcAbi } from "../../src/lib/chain/index.ts";
+// ALCHEMY_RPC_URL, CONFIRMATION_RPC_URL e a URL do Pimlico podem embutir chaves de API.
+import { custom, decodeEventLog, http, isAddressEqual, parseAbiItem, type PublicClient } from "viem";
+import { createConfirmationClient, mockUsdcAbi, readConfirmationRpcConfig } from "../../src/lib/chain/index.ts";
 
 type Hex = `0x${string}`;
 
 /** Variáveis exigidas pela suíte somente leitura. */
-export const READ_ENV = ["ALCHEMY_RPC_URL", "PIMLICO_API_KEY", "MOCK_USDC_ADDRESS", "TREASURY_ADDRESS"] as const;
+export const READ_ENV = ["ALCHEMY_RPC_URL", "CONFIRMATION_RPC_URL", "PIMLICO_API_KEY", "MOCK_USDC_ADDRESS", "TREASURY_ADDRESS"] as const;
 /** Variáveis adicionais exigidas pela suíte de escrita (opt-in). */
 export const WRITE_ENV = [...READ_ENV, "TREASURY_PRIVATE_KEY"] as const;
 
@@ -39,8 +38,10 @@ function scrubbedError(error: unknown): Error {
   return scrubbed;
 }
 
-export function sepoliaPublicClient(): PublicClient {
-  const inner = http(env("ALCHEMY_RPC_URL"), { retryCount: 2, timeout: 20_000 })({ chain: sepolia, retryCount: 2 });
+export function sepoliaPublicClient(rpcVariable: "ALCHEMY_RPC_URL" | "CONFIRMATION_RPC_URL" = "ALCHEMY_RPC_URL"): PublicClient {
+  const config = readConfirmationRpcConfig(process.env);
+  const rpcUrl = rpcVariable === "ALCHEMY_RPC_URL" ? config.rpcUrl : config.confirmationRpcUrl;
+  const inner = http(rpcUrl, { retryCount: 2, timeout: 20_000 })({ retryCount: 2 });
   const transport = custom({
     async request(args: { method: string; params?: unknown }) {
       try {
@@ -50,7 +51,7 @@ export function sepoliaPublicClient(): PublicClient {
       }
     },
   }, { retryCount: 0 }); // o transporte interno já faz as novas tentativas
-  return createPublicClient({ chain: sepolia, transport });
+  return createConfirmationClient(rpcUrl, transport);
 }
 
 /** Mensagem de erro segura (somente o tipo), para não vazar URLs com chave em asserts. */
@@ -64,6 +65,7 @@ export interface HistoricalTransfer {
   to: Hex;
   value: bigint;
   blockNumber: bigint;
+  blockHash: Hex;
 }
 
 const TRANSFER_EVENT = parseAbiItem("event Transfer(address indexed from, address indexed to, uint256 value)");
@@ -79,7 +81,7 @@ export async function findTreasuryTransfer(
   client: PublicClient,
   token: Hex,
   treasury: Hex,
-  { maxBlocks = 50_000n, maxCalls = 300 } = {},
+  { maxBlocks = 50_000n, maxCalls = 300, throughBlock }: { maxBlocks?: bigint; maxCalls?: number; throughBlock?: bigint } = {},
 ): Promise<HistoricalTransfer | null> {
   let txHash: Hex | null = null;
   try {
@@ -87,7 +89,7 @@ export async function findTreasuryTransfer(
       method: "alchemy_getAssetTransfers" as never,
       params: [{
         fromBlock: "0x0",
-        toBlock: "latest",
+        toBlock: throughBlock === undefined ? "latest" : `0x${throughBlock.toString(16)}`,
         fromAddress: treasury,
         contractAddresses: [token],
         category: ["erc20"],
@@ -103,7 +105,7 @@ export async function findTreasuryTransfer(
   }
 
   if (!txHash) {
-    const latest = await client.getBlockNumber();
+    const latest = throughBlock ?? await client.getBlockNumber();
     const floor = latest > maxBlocks ? latest - maxBlocks : 0n;
     let span = 10_000n;
     let toBlock = latest;
@@ -124,12 +126,15 @@ export async function findTreasuryTransfer(
   if (!txHash) return null;
 
   const receipt = await client.getTransactionReceipt({ hash: txHash });
+  if (throughBlock !== undefined && receipt.blockNumber > throughBlock) {
+    throw new Error("RPC retornou uma transferência além do limite histórico safe solicitado.");
+  }
   for (const log of receipt.logs) {
     if (!isAddressEqual(log.address, token)) continue;
     try {
       const { args } = decodeEventLog({ abi: mockUsdcAbi, eventName: "Transfer", topics: log.topics as [Hex, ...Hex[]], data: log.data, strict: true });
       if (isAddressEqual(args.from, treasury)) {
-        return { txHash, from: args.from, to: args.to, value: args.value, blockNumber: receipt.blockNumber };
+        return { txHash, from: args.from, to: args.to, value: args.value, blockNumber: receipt.blockNumber, blockHash: receipt.blockHash };
       }
     } catch {
       continue;

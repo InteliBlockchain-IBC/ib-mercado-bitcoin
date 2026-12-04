@@ -144,7 +144,7 @@ test("operação atual cobre assinatura, preparo em ambos os modos e confirmaç�
   const notice = (status: Transaction["status"], privy = true) =>
     currentOperationNotice(stateWith({ status }).transactions[0], privy);
   assert.match(notice("awaiting_user_signature"), /Assine no navegador/);
-  assert.match(notice("processing"), /preparada na Sepolia/);
+  assert.match(notice("processing"), /preparação.*sem comprovação de envio/);
   assert.match(notice("processing", false), /janela de simulação/);
   assert.match(notice("confirmed"), /saldos foram atualizados/);
   assert.match(notice("unknown", false), /segue reservado/);
@@ -230,7 +230,7 @@ test("detalhe preserva contexto de envio, link, ação e frase de devolução j�
   const transaction = stateWith({ status: "submitted" }).transactions[0];
   for (const direction of ["mb_to_wallet", "wallet_to_mb"] as const) {
     const html = renderToStaticMarkup(createElement(TransactionDetail, { tx: { ...transaction, direction }, privy: true }));
-    assert.match(html, direction === "mb_to_wallet" ? /tesouraria/ : /UserOperation entregue/);
+    assert.match(html, direction === "mb_to_wallet" ? /tesouraria/ : /UserOperation registrada/);
   }
   const known = { ...transaction, status: "failed" as const, settledAt: "2026-01-01T00:01:00.000Z", failureReason: "O valor reservado foi devolvido." };
   const html = renderToStaticMarkup(createElement(TransactionDetail, {
@@ -242,4 +242,55 @@ test("detalhe preserva contexto de envio, link, ação e frase de devolução j�
   assert.match(html, /Ação disponível/);
   assert.match(html, /Ver no explorador/);
   assert.match(renderToStaticMarkup(createElement(TransactionDetail, { tx: transaction, privy: false })), /Simulada · sem registro on-chain/);
+});
+
+test.each([
+  ["queued", "unknown", /fila/i],
+  ["attempted", "unknown", /tentativa registrada/i],
+  ["acknowledged", "submitted", /ACK recebido/i],
+  ["acknowledged", "unknown", /ACK recebido/i],
+] as const)("UI distingue %s de liquidação financeira (%s)", (broadcastState, status, evidence) => {
+  const state = stateWith({
+    status, broadcastState, txHash: `0x${"31".repeat(32)}`,
+    submittedAt: "2026-01-01T00:00:00.000Z",
+  });
+  state.mode = "privy";
+  state.balances.custodialAvailable = "9.00";
+  state.balances.custodialReserved = "1.00";
+  const tx = state.transactions[0];
+  for (const text of [
+    transferNotice(state, KEY), currentOperationNotice(tx, true),
+    renderToStaticMarkup(createElement(StatusBadge, { transaction: tx, privy: true })),
+    renderToStaticMarkup(createElement(TransactionDetail, { tx, privy: true })),
+  ]) {
+    assert.match(text, evidence);
+    assert.doesNotMatch(text, /foi enviada|entregue ao bundler|já propagada|saldo.*atualizado|voltou à origem/i);
+  }
+});
+
+test.each(["confirmed", "failed"] as const)("evidência independente é distinta de ACK no estado %s", (status) => {
+  const tx = stateWith({
+    status, broadcastState: "observed", txHash: `0x${"32".repeat(32)}`,
+    settledAt: "2026-01-01T00:01:00.000Z",
+  }).transactions[0];
+  for (const html of [
+    renderToStaticMarkup(createElement(StatusBadge, { transaction: tx, privy: true })),
+    renderToStaticMarkup(createElement(TransactionDetail, { tx, privy: true })),
+  ]) {
+    assert.match(html, /independente/i);
+    assert.doesNotMatch(html, /ACK recebido/i);
+  }
+});
+
+test("registro legado sem evidência não é apresentado como envio comprovado", () => {
+  const state = stateWith({ status: "submitted", broadcastState: null, txHash: `0x${"33".repeat(32)}` });
+  state.mode = "privy";
+  const tx = state.transactions[0];
+  for (const text of [
+    transferNotice(state, KEY), currentOperationNotice(tx, true),
+    renderToStaticMarkup(createElement(TransactionDetail, { tx, privy: true })),
+  ]) {
+    assert.match(text, /registrad/i);
+    assert.doesNotMatch(text, /enviada|entregue ao bundler|Registro na blockchain/i);
+  }
 });

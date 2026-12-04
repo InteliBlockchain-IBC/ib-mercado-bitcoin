@@ -1,5 +1,6 @@
 // SERVER-ONLY: usa a tesouraria e o segredo do app Privy. Nunca importe em componentes cliente.
-import { PrivyClient } from "@privy-io/server-auth";
+import { PrivyClient } from "@privy-io/node";
+import { createPrivyAuthAdapter } from "./privy-auth-adapter.ts";
 import { createPublicClient, getAddress, http, isAddress, isAddressEqual } from "viem";
 import { sepolia } from "viem/chains";
 import {
@@ -22,22 +23,25 @@ import type {
 import type { Direction, SignatureRequest } from "../domain/contracts.ts";
 import { BridgeError } from "../domain/money.ts";
 import { registerPrivyFactory, SEPOLIA_CHAIN_ID } from "./wallet-provider.ts";
-import type { ObservationResult, PersistedOperation, SubmitResult, TransferRoute, WalletProvider } from "./wallet-provider.ts";
+import type { BroadcastPreflightResult, ObservationResult, PersistedOperation, SubmitResult, TransferRoute, WalletProvider } from "./wallet-provider.ts";
 
 type Hex = `0x${string}`;
 const HASH_32 = /^0x[0-9a-fA-F]{64}$/;
 
 /** Verificação independente do receipt e do evento Transfer na rede. */
-type VerifyTransfer = (client: ReceiptReader, expected: ExpectedTransfer) => Promise<VerificationResult>;
+type VerifyTransfer = (clients: readonly [ReceiptReader, ReceiptReader], expected: ExpectedTransfer) => Promise<VerificationResult>;
 
 export interface PrivyProviderDeps {
   /** Endereço do contrato Mock USDC (6 decimais) em Sepolia. */
   token: Hex;
   treasury: TreasurySender;
   publicClient: ReceiptReader;
+  confirmationClient: ReceiptReader;
   /** Bundler (Pimlico): `eth_getUserOperationReceipt`. */
   userOperations: UserOperationReader;
   initialize?: () => Promise<void>;
+  validateTokenContract?: (token: Hex) => Promise<void>;
+  preflightBroadcast?: (operation: PersistedOperation, signedPayload: string) => Promise<BroadcastPreflightResult>;
   broadcast?: (operation: PersistedOperation, signedPayload: string) => Promise<void>;
   /** Injetável em testes; padrão: `verifyTransfer` do módulo chain. */
   verify?: VerifyTransfer;
@@ -80,11 +84,15 @@ export class PrivyWalletProvider implements WalletProvider {
     );
   }
 
-  async initialize(): Promise<void> {
-    await this.deps().initialize?.();
+  async preflightBroadcast(operation: PersistedOperation, signedPayload: string): Promise<BroadcastPreflightResult> {
+    if (!operation.token) throw new BridgeError("INVALID_OPERATION", "Operação sem contrato autenticado. A reserva exige conciliação manual.", 409);
+    const deps = this.deps();
+    if (!deps.broadcast) throw new Error("Transmissão Sepolia indisponível.");
+    return deps.preflightBroadcast?.(operation, signedPayload);
   }
 
   async broadcast(operation: PersistedOperation, signedPayload: string): Promise<void> {
+    if (!operation.token) throw new BridgeError("INVALID_OPERATION", "Operação sem contrato autenticado. A reserva exige conciliação manual.", 409);
     const broadcast = this.deps().broadcast;
     if (!broadcast) throw new Error("Transmissão Sepolia indisponível.");
     await broadcast(operation, signedPayload);
@@ -103,26 +111,33 @@ export class PrivyWalletProvider implements WalletProvider {
   }
 
   async submit(operation: PersistedOperation): Promise<SubmitResult> {
-    if (operation.direction === "wallet_to_mb") return { status: "awaiting_user_signature" };
+    if (!operation.token) throw new BridgeError("INVALID_OPERATION", "Operação sem contrato autenticado. A reserva exige conciliação manual.", 409);
+    if (operation.direction === "wallet_to_mb") {
+      const deps = this.deps();
+      await deps.initialize?.();
+      if (!deps.validateTokenContract) return { status: "awaiting_user_signature" };
+      await deps.validateTokenContract(operation.token as Hex);
+      return { status: "awaiting_user_signature", tokenValidated: true };
+    }
     const { treasury } = this.deps();
     if (!operation.toAddress || operation.amountUnits === null) {
       throw new BridgeError("INVALID_OPERATION", "Operação sem destino ou valor on-chain persistido.", 500);
     }
-    const { txHash, signedPayload } = await treasury.prepareTransfer(operation.toAddress as Hex, operation.amountUnits);
+    const { txHash, signedPayload } = await treasury.prepareTransfer(operation.toAddress as Hex, operation.amountUnits, operation.token as Hex);
     return { status: "submitted", txHash: txHash.toLowerCase(), ...(signedPayload && { signedPayload }) };
   }
 
-  async observe(operation: PersistedOperation): Promise<ObservationResult> {
-    await this.initialize();
-    if (operation.direction === "wallet_to_mb") return this.observeUserOperation(operation);
+  async observe(operation: PersistedOperation, _now: number, persistCandidate: (txHash: string) => void): Promise<ObservationResult> {
+    if (!operation.token) return { status: "pending" };
+    if (operation.direction === "wallet_to_mb") return this.observeUserOperation(operation, persistCandidate);
     // Sem hash não há o que verificar; a regra de expiração do ledger decide o desfecho.
     if (!operation.txHash || !operation.fromAddress || !operation.toAddress || operation.amountUnits === null) {
       return { status: "pending" };
     }
-    const { token, publicClient, verify = verifyTransfer } = this.deps();
-    const result = await verify(publicClient, {
+    const { publicClient, confirmationClient, verify = verifyTransfer } = this.deps();
+    const result = await verify([publicClient, confirmationClient], {
       txHash: operation.txHash as Hex,
-      token,
+      token: operation.token as Hex,
       from: operation.fromAddress as Hex,
       to: operation.toAddress as Hex,
       units: operation.amountUnits,
@@ -139,52 +154,65 @@ export class PrivyWalletProvider implements WalletProvider {
    * confirmação também exige um único Transfer no segmento da operação alvo.
    * Resultados negativos sem esse vínculo mantêm a reserva em `unknown`.
    */
-  private async observeUserOperation(operation: PersistedOperation): Promise<ObservationResult> {
-    if (!operation.userOpHash || !operation.fromAddress || !operation.toAddress || operation.amountUnits === null) {
+  private async observeUserOperation(operation: PersistedOperation, persistCandidate: (txHash: string) => void): Promise<ObservationResult> {
+    if (!operation.token || !operation.userOpHash || !operation.fromAddress || !operation.toAddress || operation.amountUnits === null) {
       return { status: "pending" };
     }
-    const { token, publicClient, userOperations, verify = verifyTransfer } = this.deps();
-    const receipt = await userOperations.getUserOperationReceipt(operation.userOpHash as Hex);
-    if (!receipt) return { status: "pending" };
-    const txHash = receipt.receipt?.transactionHash;
-    if (typeof txHash !== "string" || !HASH_32.test(txHash)) {
-      throw new Error("Receipt da UserOperation sem hash de transação válido.");
-    }
-    const found = { txHash: txHash.toLowerCase() };
-
-    const expected: ExpectedTransfer = {
-      txHash: txHash as Hex,
-      token,
-      from: operation.fromAddress as Hex,
-      to: operation.toAddress as Hex,
-      units: operation.amountUnits,
-      chainId: SEPOLIA_CHAIN_ID,
-    };
-    const result = await verify(publicClient, {
-      ...expected,
-      userOperation: {
-        hash: operation.userOpHash as Hex,
-        sender: operation.fromAddress as Hex,
-        entryPoint: ENTRY_POINT_V06,
-      },
-    });
-    if (result.status === "confirmed") return { status: "confirmed", ...found };
-    if (result.status === "failed") {
-      if (result.failureEvidence !== "user_operation") {
-        throw new Error("A falha observada não está atribuída à UserOperation esperada; a reserva permanece até conciliação.");
+    const { publicClient, confirmationClient, userOperations, verify = verifyTransfer } = this.deps();
+    const inspect = async (txHash: string): Promise<ObservationResult> => {
+      try {
+        const result = await verify([publicClient, confirmationClient], {
+          txHash: txHash as Hex,
+          token: operation.token as Hex,
+          from: operation.fromAddress as Hex,
+          to: operation.toAddress as Hex,
+          units: operation.amountUnits!,
+          chainId: SEPOLIA_CHAIN_ID,
+          userOperation: { hash: operation.userOpHash as Hex, sender: operation.fromAddress as Hex, entryPoint: ENTRY_POINT_V06 },
+        });
+        if (result.status === "confirmed") return { status: "confirmed", txHash };
+        if (result.status === "failed" && result.failureEvidence === "user_operation") {
+          return { status: "failed", reason: result.reason, txHash };
+        }
+      } catch {
+        // Uma fonte indisponível não invalida o localizador nem autoriza liquidação.
       }
-      return { status: "failed", reason: result.reason, ...found };
+      return { status: "pending", candidateTxHash: txHash };
+    };
+    const retained = new Set([operation.candidateTxHash, ...(operation.candidateTxHistory ?? [])]);
+    for (const hash of retained) {
+      if (!hash) continue;
+      const local = await inspect(hash);
+      if (local.status !== "pending") return local;
     }
-    // O hash indicado pelo bundler só vira evidência persistida após uma conclusão independente.
-    return { status: "pending" };
+    let candidate = operation.candidateTxHash;
+    let lookupError: unknown;
+    let found: string | null = null;
+    try {
+      const receipt = await userOperations.getUserOperationReceipt(operation.userOpHash as Hex);
+      if (receipt) {
+        const locator = receipt.receipt?.transactionHash;
+        if (typeof locator === "string" && HASH_32.test(locator)) found = locator.toLowerCase();
+        else lookupError = new Error("Receipt da UserOperation sem hash de transação válido.");
+      }
+    } catch (error) { lookupError = error; }
+    if (found && !retained.has(found)) {
+      // Captura síncrona antes dos RPCs; falha de persistência deve propagar.
+      persistCandidate(found);
+      candidate = found;
+      const local = await inspect(found);
+      if (local.status !== "pending") return local;
+    }
+    if (lookupError && !candidate && !operation.candidateTxHistory?.length) throw lookupError;
+    return candidate ? { status: "pending", candidateTxHash: candidate } : { status: "pending" };
   }
 
   signatureRequest(operation: PersistedOperation): SignatureRequest | null {
     if (operation.direction !== "wallet_to_mb" || operation.status !== "awaiting_user_signature") return null;
-    if (!operation.toAddress || !operation.fromAddress || !operation.ownerAddress || operation.amountUnits === null) return null;
+    if (!operation.token || !operation.toAddress || !operation.fromAddress || !operation.ownerAddress || operation.amountUnits === null) return null;
     return {
       chainId: SEPOLIA_CHAIN_ID,
-      token: getAddress(this.deps().token),
+      token: getAddress(operation.token),
       to: operation.toAddress,
       amountUnits: operation.amountUnits.toString(),
       smartAccount: operation.fromAddress,
@@ -296,7 +324,7 @@ export function getPrivyAuthClient(env: NodeJS.ProcessEnv = process.env): PrivyA
     if (!appId || !secret) {
       throw new BridgeError("MISSING_CONFIG", "PRIVY_APP_ID e PRIVY_APP_SECRET devem estar configurados no servidor.", 503);
     }
-    privyAuthClient = new PrivyClient(appId, secret);
+    privyAuthClient = createPrivyAuthAdapter(new PrivyClient({ appId, appSecret: secret }));
   }
   return privyAuthClient;
 }

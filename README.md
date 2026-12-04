@@ -9,6 +9,8 @@ A aplicação não é uma plataforma oficial do Mercado Bitcoin e usa apenas ati
 
 Para instalar e executar nos dois modos, siga [Reproduzir localmente](docs/reproduzir-localmente.md).
 
+**Por: Marcus Felipe dos Santos Valente, Isaac Nicolas Alves da Silva e Rafael Ryu Tati Nakahara.**
+
 ## Executar
 
 Requer **Node.js 24 ou superior** e npm. O banco usa o módulo SQLite nativo do Node.js; algumas versões podem emitir um aviso de API experimental.
@@ -29,19 +31,23 @@ Guarde esse par: a chave pública é a referência do avaliador e a privada assi
 
 Abra [http://127.0.0.1:3000](http://127.0.0.1:3000). Informe um e-mail de demonstração, solicite o código e entre com **123456**. O desafio expira em dez minutos e é consumido no login; para entrar novamente, solicite outro. Nenhum e-mail é enviado.
 
-O SQLite fica em `data/bridge.sqlite` no simulado e `data/bridge-sepolia.sqlite` no Privy. Use um arquivo por modo e faça o binding com o modo correspondente. Os caminhos das chaves podem ficar em `.env.local`, conforme [`.env.example`](.env.example); não copie a privada para o repositório. Sem um emissor válido, novas transferências retornam erro antes de reservar saldo. Login, leitura, replay e conciliação de operações existentes continuam disponíveis.
+O simulado usa por padrão `data/bridge.sqlite`. No Privy, o SQLite autorizado é exclusivamente o `databasePath` absoluto do perfil privado retido, não um arquivo presumido em `data/`. Use um arquivo por modo e faça o binding com o modo correspondente. Os caminhos das chaves podem ficar em `.env.local`, conforme [`.env.example`](.env.example); não copie a privada para o repositório. Sem um emissor válido, novas transferências retornam erro antes de reservar saldo. Login, leitura, replay e conciliação de operações existentes continuam disponíveis.
 
 ## Configuração da PoC Sepolia
 
-O modo padrão é `simulated`. Para a PoC real, defina `WALLET_PROVIDER=privy` e forneça em `.env`/`.env.local` (ou num cofre de segredos) o projeto Privy, RPC Alchemy Sepolia, chave Pimlico, endereço do Mock USDC com seis decimais, tesouraria de teste e fundos Sepolia. O passo a passo, incluindo o deploy do token com `scripts/poc/deploy-mock-usdc.sh` e o `npm run diagnose:sepolia`, está em [docs/reproduzir-localmente.md](docs/reproduzir-localmente.md). `PRIVY_APP_SECRET`, `PIMLICO_API_KEY` e `TREASURY_PRIVATE_KEY` são segredos exclusivamente server-side: não use prefixo `NEXT_PUBLIC_`, não exponha no navegador e não os copie para issues, capturas ou logs.
+O modo padrão é `simulated`. Para a PoC real, defina `WALLET_PROVIDER=privy` e forneça em `.env`/`.env.local` (ou num cofre de segredos) o projeto Privy, RPC Sepolia A (`ALCHEMY_RPC_URL`), segundo RPC (`CONFIRMATION_RPC_URL`), chave Pimlico, endereço do Mock USDC com seis decimais, tesouraria de teste e fundos Sepolia. O passo a passo está em [Reproduzir localmente](docs/reproduzir-localmente.md). Segredos e URLs de infraestrutura são exclusivamente server-side: não use prefixo `NEXT_PUBLIC_`, não os exponha no navegador nem em issues, capturas ou logs.
 
-O modo real deve validar no servidor `chainId` 11155111, bytecode e `decimals()` do token, remetente, destinatário, valor, receipt e evento `Transfer` antes de liquidar qualquer saldo. Um hash devolvido pelo navegador é evidência para observação, nunca confirmação financeira.
+Confirmação e falha on-chain atribuída exigem concordância dos dois leitores sobre transação, receipt, chain ID, eventos e bloco canônico. Cada cabeça `safe` deve ser coerente; o checkpoint comum fica em `min(safeA.number, safeB.number)`, com hash canônico corroborado em ambos. O receipt deve ser canônico nos dois e não posterior a esse checkpoint; as pontas não precisam ter a mesma altura. Isso pode levar minutos, sem bypass. URLs HTTPS de origens normalizadas distintas são apenas o mínimo validado; o operador deve selecionar provedores operacionalmente independentes. Conluio ou erro comum continua sendo um limite. Hash ou ACK não confirma saldo.
 
-Depois de preencher o ambiente de teste, execute `npm run preflight:poc`. O comando só verifica presença e formato das variáveis, não mostra segredos e não faz chamadas para Privy, RPC ou bundler. Ele não substitui a verificação on-chain exigida pelo roadmap.
+Preserve um perfil de startup privado fora do repositório e use **o mesmo caminho absoluto** em toda a sequência Privy: `npm run poc:profile -- --profile "$PROFILE" -- preflight`, depois `diagnose` e `dev` (perfil `development`), ou `build` / `start` (perfil `production`). Reinícios repetem o mesmo perfil. O wrapper fixa modo, SQLite, RPCs, token e tesouraria antes de carregar o Next; shell e `.env` posteriores não redirecionam esses campos. Preflight é offline; diagnóstico contata os serviços autorizados somente para leitura. Veja o [formato e comandos POSIX/PowerShell](docs/reproduzir-localmente.md#ambiente-e-modo-dos-comandos).
+
+Para importar, preservar ou substituir um ledger Privy, siga o [procedimento de identidade e perfil](docs/reproduzir-localmente.md#ambiente-e-modo-dos-comandos): destino explícito, binding correspondente e `ledgerId` efetivamente retornado. Uma base nova exige um **novo perfil**; preserve a base e o perfil anteriores, sem reset por caminho padrão.
+
+Na devolução AA, os dois leitores devem corroborar chain ID, bytecode e seis decimais do token fixado antes da assinatura. Essa proveniência privada persiste; atestações antigas baseadas só no primário exigem nova validação antes do claim, enquanto trabalho já corroborado pode retransmitir sem leituras redundantes durante indisponibilidade. Localizadores de bundle são extraídos da resposta bruta e persistidos sem depender da formatação de campos acessórios nem de confirmação RPC. Isso recupera dicas já capturadas, não histórico nunca descoberto. `submitted`/`unknown` mantêm reserva sem crédito até evidência comum `safe`. Recuperação cobre bloqueios novos e predecessores, inclusive token autenticado por uma versão anterior ainda parado na sentinela; ambiguidade e falha legada sem atribuição continuam manuais.
 
 ### Executar a PoC no navegador (modo `privy`)
 
-Com `WALLET_PROVIDER=privy` e o ambiente validado, `npm run dev` exibe a faixa **"Testnet Sepolia — ativos de teste, não é produto oficial"** e esconde os controles exclusivos do simulador (laboratório, escolha de resultado, troca de rede e reinício). O SDK `@privy-io/react-auth` só é carregado no navegador quando `GET /api/state` devolve `mode: "privy"` e um `privyAppId` público; no modo simulado ele não é baixado.
+Com o perfil `development` validado, `npm run poc:profile -- --profile "$PROFILE" -- dev` exibe a faixa **"Testnet Sepolia — ativos de teste, não é produto oficial"** e esconde os controles exclusivos do simulador. O SDK `@privy-io/react-auth` só é carregado no navegador quando `GET /api/state` devolve `mode: "privy"` e um `privyAppId` público; no modo simulado ele não é baixado.
 
 #### Fluxo ERC-4337 (account abstraction)
 
@@ -55,9 +61,15 @@ EOA Privy (assina o userOpHash) ─► Coinbase Smart Account (sender) ─► Us
 1. Entre com o e-mail de demonstração e use **Conectar wallet**. A Privy autentica e cria ou recupera a EOA embedded; a interface envia apenas o access token para `POST /api/wallet/link`. O servidor deriva o endereço contrafactual da smart account (sem deploy, sem gas) e o exibe como **Smart account (ERC-4337)**; a EOA aparece menor, como **Assinante (EOA Privy)**.
 2. **Financie a smart account, não a EOA.** Copie o endereço da smart account na interface e envie ETH Sepolia de um faucet para ele. Sem saldo, a interface bloqueia a assinatura e mostra o aviso "A smart account precisa de ETH Sepolia para pagar o gas". A primeira UserOperation também implanta a conta (`initCode`) e por isso custa mais gas que as seguintes.
 3. Para **wallet → conta MB**, crie a transferência e use **Assinar no navegador**. A EOA Privy assina a UserOperation da smart account vinculada. O servidor persiste a operação assinada e seu hash antes de transmiti-la ao bundler e acompanha o recibo.
-4. Os estados exibidos são *Aguardando assinatura*, *UserOperation enviada — aguardando bundler/Sepolia*, *Indeterminada — reconsultando*, *Confirmada* e *Falhou*, com link para o explorador quando existir. Um worker no servidor reconcilia as pendências e a interface recebe cada mudança por **SSE** (`GET /api/events`), voltando ao polling só se a conexão cair. A interface nunca marca uma transferência como confirmada por conta própria.
+4. Acompanhe o estado pelo servidor e por **SSE** (`GET /api/events`), com polling se a conexão cair. `processing` é preparação, não transmissão; `submitted` pode ser apenas trabalho assinado persistido em fila. `broadcastState` distingue `queued`, `attempted`, `acknowledged` e `observed` (legado pode ser nulo). Claim ou ACK não prova propagação nem confirmação; só evidência independente finalizada autoriza liquidação. A interface nunca confirma por conta própria.
 
 O proxy JSON-RPC exige uma sessão autenticada. Use `POST /api/rpc` para consultas e `POST /api/transfers/{id}/rpc` para registrar uma UserOperation assinada. A `PIMLICO_API_KEY` (obtida em [dashboard.pimlico.io](https://dashboard.pimlico.io)) e a URL do RPC ficam **somente no servidor**; nunca use `NEXT_PUBLIC_` para elas.
+
+O token é fixado na reserva e não muda com a configuração posterior. Se faltarem temporariamente as chaves originais do emissor, restaure-as com o binding existente: a recuperação autenticada retoma a fase elegível, preservando relógios e proveniência, sem reviver envios legados. Token irrecuperável fica manual, sem liquidação, estorno ou transmissão automática. Candidato atual e histórico de candidatos de bundle inconclusivos permanecem privados e sobrevivem a substituições/reinícios; só uma decisão terminal verificada publica o hash.
+
+O orçamento AA é de **três tentativas totais vitalícias por payload**, reivindicadas atomicamente antes do send, mas **depois** de `preflightBroadcast` somente leitura. Falha de configuração/dependência/token nesse preflight não consome tentativa. ACK e reinício não renovam orçamento nem eliminam bytes; no limite, os bytes são removidos e só a observação continua, com backoff de `POC_OBSERVATION_TIMEOUT_MS`. Legado sem orçamento conhecido não retransmite automaticamente; tesouraria tem política separada.
+
+`POC_OBSERVATION_TIMEOUT_MS` (15 min) também expira preparação durável interrompida comprovadamente pré-envio, sem bytes/hash persistidos (`processing`), com estorno, e marca observação inconclusiva como `unknown` após o prazo desde o registro assinado/envio, mantendo reserva. `POC_SIGNATURE_TIMEOUT_MS` (10 min) expira a espera durável por assinatura ainda não recebida. Trabalho já assinado em fila não é espera por assinatura nem preparação interrompida. Após possível envio, tempo sozinho nunca autoriza estorno; exige falha atribuída finalizada. Legado ambíguo fica manual mesmo sem hash; `timeout` com estorno fictício é só do simulador. Consulte a [tabela operacional](docs/integration.md#observação-expiração-e-retomada).
 
 ## Roteiro para a equipe
 
@@ -93,7 +105,7 @@ npm run zk:reservation:verify -- --certificate certificado.json --trusted-public
 
 O avaliador precisa do código público, dependências e cache público preparados. Não precisa do SQLite, da sessão ou da chave privada. Saídas: 0 aceito; 1 arquivo lido mas inválido, operação divergente ou prova recusada; 2 arquivo/configuração indisponível ou falha operacional. A chave recebida junto do certificado não estabelece confiança.
 
-O comprovante atesta a reserva histórica, inclusive se a operação depois falhar. Não prova liquidação, lastro on-chain ou completude do histórico. Quem controla o emissor e sua chave pode atestar estados fictícios coerentes. Registros sem captura aparecem como indisponíveis, sem reconstrução retroativa. Se só a privada for perdida, mantenha a pública e o binding para verificar capturas existentes; restaure a privada original para novas reservas. `export-public` recupera o arquivo público a partir da privada preservada, sem gerar outra chave.
+O comprovante combina autenticidade da captura assinada por um emissor previamente confiado, integridade dos dados públicos, relação privada do circuito e vínculo à referência `expected` guardada antes do certificado. Atesta a reserva histórica, inclusive se a operação depois falhar; não prova solvência, reservas bancárias, passivos completos, liquidação ou lastro on-chain, identidade econômica, honestidade do servidor antes da assinatura nem auditoria formal. Quem controla o emissor pode assinar estados fictícios coerentes. Registros sem captura ficam indisponíveis, sem reconstrução retroativa. Se só a privada for perdida, preserve a pública e o binding para verificar capturas existentes; restaure a privada original para novas reservas. `export-public` recupera a pública da privada preservada, sem gerar outra chave.
 
 Testes e reconstrução do circuito novo:
 
@@ -208,6 +220,8 @@ npm start
 
 `npm start` usa a versão gerada por `npm run build`. Os comandos de desenvolvimento e produção escutam em `127.0.0.1` para uso local.
 
+O lockfile inclui pins de compatibilidade AppKit para a integração Privy. São uma restrição de manutenção, não garantia permanente de compatibilidade ou segurança: atualizações exigem revisar os pins e validar autenticação, assinatura ERC-4337 e dependências novamente. Resultados de auditoria valem apenas para a revisão e a data executadas.
+
 Os testes do ledger cobrem reserva, confirmação, estorno, idempotência, precisão e conservação de saldos. Para verificar também as rotas HTTP, mantenha o servidor iniciado por `npm run dev` ou `npm start` e execute em outro terminal:
 
 ```sh
@@ -220,8 +234,10 @@ Com o ambiente da PoC Sepolia configurado, há ainda duas verificações com red
 
 ```sh
 npm run test:integration   # suíte contra a Sepolia; somente leitura por padrão (POC_INTEGRATION_WRITE=1 envia transações de teste)
-npm run reconcile:onchain  # confronta o ledger SQLite com os saldos on-chain
+npm run reconcile:onchain -- --profile "$PROFILE" # mesmo caminho absoluto retido no startup
 ```
+
+A reconciliação valida a identidade/binding `privy` e compara somente o alvo do perfil retido, sem reler `.env`, migrar ou exigir chave privada. Retornos: 0 igualdade atribuível ao token único selecionado; 1 divergência numérica; 2 alvo inválido, nenhuma conta comparável, histórico misto/indeterminado ou saldo sem origem explicada. Não é contabilidade multiativo nem prova de processo ativo, finality, solvência ou liquidação.
 
 ## Integração
 

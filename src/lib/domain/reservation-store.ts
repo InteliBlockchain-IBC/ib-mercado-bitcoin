@@ -96,6 +96,13 @@ export class ReservationEvidenceStore {
   get ledgerId(): string { return this.binding().ledgerId; }
   insert(capture: ReservationCapture): void { this.db.prepare("INSERT INTO reservation_evidence(transfer_id,capture) VALUES (?,?)").run(capture.context[3],JSON.stringify(capture)); }
   read(accountId: string, transferId: string): EvidenceSnapshot | null {
+    return this.readAuthenticated(accountId, transferId, false);
+  }
+  /** Migração aceita apenas a rota histórica assinada pelo emissor confiado. */
+  recoverToken(accountId: string, transferId: string): string | null {
+    return this.readAuthenticated(accountId, transferId, true)?.capture.context[7] ?? null;
+  }
+  private readAuthenticated(accountId: string, transferId: string, recoveringToken: boolean): EvidenceSnapshot | null {
     const row = statement(this.db,"SELECT * FROM transfers WHERE id=? AND account_id=?").get(transferId,accountId) as Row | undefined;
     if (!row) throw new BridgeError("TRANSFER_NOT_FOUND","Transferência não encontrada.",404);
     const binding = this.binding();
@@ -110,6 +117,7 @@ export class ReservationEvidenceStore {
         row.direction === (c[12] === 0 ? "mb_to_wallet" : "wallet_to_mb") && c[13] === String(row.created_at) &&
         c[8] === (row.from_address === null ? null : String(row.from_address).toLowerCase()) &&
         c[9] === (row.to_address === null ? null : String(row.to_address).toLowerCase()) &&
+        (recoveringToken && row.token_address === null || c[7] === (row.token_address === null ? null : String(row.token_address).toLowerCase())) &&
         (this.mode !== "privy" || c[11] === String(row.amount_units));
       // Token belongs to the signed historical route, not today's provider configuration.
       if (!matches || !verifyReservationAttestation(capture,this.verificationKey)) throw changed();

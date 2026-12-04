@@ -101,11 +101,14 @@ Todas são gratuitas. Os segredos ficam **somente** no `.env` / `.env.local`, qu
 | Serviço | O que criar | Variável |
 |---|---|---|
 | [Alchemy](https://www.alchemy.com) | App na rede **Ethereum Sepolia** → copie a URL HTTPS `https://eth-sepolia.g.alchemy.com/v2/<key>` | `ALCHEMY_RPC_URL` |
+| Segundo provedor RPC | Endpoint **Ethereum Sepolia HTTPS**, com origem distinta do RPC A | `CONFIRMATION_RPC_URL` |
 | [Pimlico](https://dashboard.pimlico.io) | API key com **Bundler** habilitado. O paymaster não é usado; o aviso de "sponsorship" do painel não afeta a PoC | `PIMLICO_API_KEY` |
 | [Privy](https://dashboard.privy.io) | App novo → App ID e App Secret. Em *Login methods*, ative **e-mail**; em *Embedded wallets*, ative **Ethereum**; em *Allowed origins*, adicione `http://127.0.0.1:3000` | `PRIVY_APP_ID`, `PRIVY_APP_SECRET` |
 | Carteira da tesouraria | Uma carteira **nova, só para testes**: `cast wallet new` (WSL) ou uma conta nova no MetaMask | `TREASURY_ADDRESS`, `TREASURY_PRIVATE_KEY` |
 
 A chave privada precisa estar no formato `0x` + 64 caracteres hexadecimais. O MetaMask exporta sem o `0x`; acrescente-o.
+
+Escolha provedores operacionalmente independentes para A e confirmação. O validador exige HTTPS e origens normalizadas distintas: case, ponto final DNS, porta 443, credenciais e caminhos não distinguem origem; dois domínios do mesmo operador não demonstram independência. Ambos precisam suportar `safe` e consulta de bloco canônico por número. Conluio/erro comum permanece limite. URLs só no servidor.
 
 ### 3.2 Arquivo `.env`
 
@@ -121,24 +124,46 @@ PRIVY_APP_ID=...
 PRIVY_APP_SECRET=...
 PIMLICO_API_KEY=pim_...
 ALCHEMY_RPC_URL=https://eth-sepolia.g.alchemy.com/v2/...
+CONFIRMATION_RPC_URL=https://sepolia.provedor-independente.example/rpc
 TREASURY_ADDRESS=0x...
 TREASURY_PRIVATE_KEY=0x...
 MOCK_USDC_ADDRESS=            # preenchido no passo 3.4
 ```
 
-Deixe **uma única** linha `WALLET_PROVIDER`. Valide o formato sem expor valores:
+Após preencher o token no passo 3.4, prepare o binding e o perfil abaixo antes de executar qualquer comando Privy.
 
-```bash
-npm run preflight:poc
+### Ambiente e modo dos comandos
+
+Configure `MB_RESERVATION_SIGNING_KEY_PATH` e `MB_RESERVATION_VERIFY_KEY_PATH` com o par local preservado. Com o servidor parado, escolha um SQLite absoluto e faça o binding:
+
+```sh
+export MB_DATABASE_PATH="/caminho/pessoal/bridge-sepolia.sqlite"
+npm run reservation:key -- bind --database "$MB_DATABASE_PATH" --public "$MB_RESERVATION_VERIFY_KEY_PATH" --mode privy
+export PROFILE="/caminho/pessoal/startup.json"
 ```
 
-Configure também `MB_RESERVATION_SIGNING_KEY_PATH` e `MB_RESERVATION_VERIFY_KEY_PATH` com o par local criado no modo simulado. Com o servidor parado, faça o binding do banco Privy, sem transações de rede:
+Crie uma única vez esse JSON privado fora do repositório, com permissões pessoais (`0600` em POSIX, ACL privada no Windows). Campos obrigatórios, sem extras: `schema` = `mbwb.poc.startup-profile.v1`; `mode` = `development` ou `production`; `databasePath` = caminho absoluto do SQLite vinculado; `ledgerId` = UUID minúsculo emitido pelo binding; `rpcUrl` e `confirmationRpcUrl` = os dois HTTPS de origens distintas; `tokenAddress` e `treasuryAddress` = endereços não zero. Use valores do lançamento autorizado, não reconstrua o arquivo de um `.env` alterado. Não publique, projete nem versione o perfil: URLs podem conter segredos. Credenciais Privy/Pimlico, chave da tesouraria e caminhos das chaves do emissor continuam no ambiente/cofre ou `.env.local`.
 
-```bash
-npm run reservation:key -- bind --database data/bridge-sepolia.sqlite --public "$MB_RESERVATION_VERIFY_KEY_PATH" --mode privy
+**Importação e preservação:** para um ledger Privy já vinculado, use exatamente o `databasePath` e a identidade do perfil retido; não faça novo binding para trocar a identidade existente. Se importar um SQLite legado sem binding, pare os processos que o abrem, preserve o original e copie para um destino absoluto explicitamente escolhido (incluindo eventuais `-wal`/`-shm`, com os processos parados). Execute `npm run reservation:key -- bind --database "/destino/absoluto/importado.sqlite" --public "$MB_RESERVATION_VERIFY_KEY_PATH" --mode privy` nesse destino, não num padrão em `data/`. Capture o `ledgerId` efetivamente retornado no JSON do comando e retenha um novo perfil privado com esse destino e essa identidade antes de preflight, diagnóstico, lançamento ou reconciliação. Não copie um `ledgerId` antigo para uma base recém-vinculada. Binding não autentica retroativamente o histórico; ambiguidade continua manual.
+
+**Base intencionalmente nova:** preserve a base e o perfil anteriores. Escolha um SQLite absoluto ainda inexistente, faça o binding explícito e crie um **novo arquivo de perfil** com o novo `databasePath` e o `ledgerId` retornado. Retenha explicitamente os demais campos autorizados; só depois selecione esse novo caminho em `$PROFILE` para toda a sequência abaixo, inclusive reinícios e reconciliação. Não apague arquivos presumidos nem reutilize silenciosamente o perfil anterior. Para backup, pare todos os processos que abrem a base e preserve o arquivo indicado pelo perfil e seus eventuais `-wal`/`-shm`, junto do perfil correspondente, em armazenamento privado.
+
+Na raiz do projeto, retenha o **mesmo caminho absoluto** para toda a linha do tempo:
+
+```sh
+npm run poc:profile -- --profile "$PROFILE" -- preflight
+npm run poc:profile -- --profile "$PROFILE" -- diagnose
+npm run poc:profile -- --profile "$PROFILE" -- dev
+# Reiniciar desenvolvimento: repita dev acima, sem recapturar o perfil.
 ```
 
-Use o mesmo caminho definido em `MB_DATABASE_PATH`, se personalizado. A chave privada permanece fora do repositório e não deve ser projetada. Um banco já vinculado recusa outra chave; restaure a original em vez de substituir a identidade do emissor.
+Produção exige perfil `mode=production`: use os mesmos `preflight` e `diagnose`, depois `npm run poc:profile -- --profile "$PROFILE" -- build` e `npm run poc:profile -- --profile "$PROFILE" -- start`. Para reiniciar, repita `start` com esse mesmo arquivo. Desenvolvimento exige `mode=development`. Não execute diagnóstico de rede sem autorização; preflight é offline. `dev`/`start` escutam somente em `127.0.0.1`; `PORT` opcional é preservado.
+
+No PowerShell, defina `$PROFILE = "C:\Pasta pessoal\startup.json"` e use `npm.cmd run poc:profile -- --profile "$PROFILE" -- preflight`, depois `diagnose` e `dev` (ou `build` e `start` em produção). Caminhos com espaços e JSON CRLF são aceitos; o arquivo deve usar caminhos absolutos nativos da máquina.
+
+No Windows, tanto `$PROFILE` quanto `databasePath` exigem caminho **fully qualified**, com drive explícito (`C:\Pasta pessoal\...`, também aceitando `C:/...`) ou UNC (`\\servidor\share\...`). `\demo\...`, `/demo/...` e `C:demo\...` dependem do drive/diretório atual e são rejeitados antes de abrir o seletor correspondente. POSIX continua aceitando seus caminhos absolutos nativos.
+
+O wrapper verifica arquivo, identidade e binding existentes somente leitura **antes** de iniciar o filho. Fixa `NODE_ENV`, `WALLET_PROVIDER=privy`, `MB_DATABASE_PATH`, ambos RPCs, token e tesouraria antes do Next. Esses campos vencem shell e arquivos `.env`; demais variáveis seguem a precedência oficial Next shell > `.env.<modo>.local` > `.env.local` > `.env.<modo>` > `.env` (`test` ignora `.env.local`). Não há descoberta de servidor ativo nem alvo implícito. Se perdeu o perfil original, pare e relance com um perfil explicitamente preservado. O simulado continua usando `npm run dev` normalmente.
 
 ### 3.3 ETH Sepolia para a tesouraria
 
@@ -167,20 +192,20 @@ Para **cunhar mais** num token já implantado, sem criar outro contrato:
 bash scripts/poc/deploy-mock-usdc.sh 5000 0xENDERECO_DO_TOKEN
 ```
 
-> Cunhe pelo menos o saldo custodial inicial da conta demo (**10.000** mUSDC). Senão, um envio MB → wallet maior que o saldo da tesouraria é recusado já na estimativa de gas, antes de ser transmitido, e fica *Falhou* com estorno imediato.
+> Cunhe pelo menos o saldo custodial inicial da conta demo (**10.000** mUSDC). Uma falha comprovada de preparação antes do envio pode estornar; um erro de rede durante ou após broadcast é inconclusivo e não autoriza estorno.
 
 ### 3.5 Diagnóstico on-chain
 
 ```bash
-npm run diagnose:sepolia
+npm run poc:profile -- --profile "$PROFILE" -- diagnose
 ```
 
-Todas as linhas devem dar `PASS`: chainId 11155111, bytecode do token, `decimals() = 6`, ETH e mUSDC na tesouraria, e Pimlico aceitando o EntryPoint v0.6. Nenhum segredo é exibido.
+Todas as linhas devem dar `PASS` e o comando sair com código 0: **ambos** os RPCs em Sepolia (11155111), suporte `safe`, cabeça canônica consultável por número e checkpoint comum no mínimo das duas alturas, com hash corroborado; depois bytecode/6 decimais, saldos positivos de ETH/mUSDC na tesouraria e EntryPoint v0.6 do Pimlico. As pontas `safe` não precisam coincidir. O comando é somente leitura, não envia e não imprime endpoints/chaves ou erros brutos de provedores. Não autentica Privy nem garante liquidação futura. Se o segundo leitor estiver indisponível, em chain errada ou sem `safe`, corrija antes de prosseguir.
 
 ### 3.6 Rodar e testar no navegador
 
 ```bash
-npm run dev
+npm run poc:profile -- --profile "$PROFILE" -- dev
 ```
 
 Em <http://127.0.0.1:3000>:
@@ -189,18 +214,41 @@ Em <http://127.0.0.1:3000>:
 2. **Conectar wallet:** faça o login Privy com o seu e-mail real (o código chega por e-mail). A tela mostra:
    - **Smart account (ERC-4337):** a carteira do usuário, que guarda os tokens;
    - **Assinante (EOA Privy):** a chave que autoriza as operações.
-3. **MB → wallet:** transfira, por exemplo, 10,00. O status vai de *Enviada — verificando na Sepolia* para *Confirmada*, com link do Etherscan. Quem paga o gas é a tesouraria.
+3. **MB → wallet:** transfira, por exemplo, 10,00. `processing` é preparação; bytes/hash persistidos ficam em fila antes do send. Acompanhe pelo servidor até **Confirmada**. Hash e ACK não confirmam saldo; a tesouraria paga gas.
 4. **Financiar a smart account:** envie cerca de **0.01 ETH Sepolia para o endereço da smart account** (não para a EOA). Use o botão *Verificar saldo*.
-5. **Wallet → MB:** transfira, por exemplo, 5,00 e clique em **Assinar no navegador**. A primeira UserOperation também implanta a smart account, por isso gasta mais gas. O status vai de *UserOperation enviada* para *Confirmada*.
+5. **Wallet → MB:** transfira, por exemplo, 5,00 e clique em **Assinar no navegador**. A primeira UserOperation também implanta a smart account e gasta mais gas. A assinatura registrada cria fila persistida; claim/ACK/observação são etapas distintas da confirmação.
 
 A tela se atualiza sozinha por **SSE** (`GET /api/events`) quando o worker do servidor confirma a operação.
 
-Verificação com rede (depois do teste no navegador):
+Confirmar ou atribuir falha on-chain exige evidência semântica concordante e receipt canônico nos dois leitores, não posterior ao checkpoint comum `min(safeA.number, safeB.number)`, cujo hash ambos corroboram. Cada cabeça `safe` deve ser coerente, sem exigir pontas iguais. Reserve minutos de latência variável, sem bypass.
 
-```bash
-npm run test:integration   # somente leitura por padrão; POC_INTEGRATION_WRITE=1 envia transações de teste
-npm run reconcile:onchain  # o ledger SQLite deve bater com os saldos on-chain
+`broadcastState` distingue fila assinada (`queued`), claim (`attempted`, não prova propagação), ACK validado (`acknowledged`, não confirmação) e decisão on-chain verificada (`observed`); histórico pode ser nulo. `submitted` pode ser só fila e `unknown` pode ser pré-condição, limite ou observação inconclusiva. `preflightBroadcast` somente leitura verifica configuração/dependências/token antes do claim; falha nele não gasta tentativa. São três tentativas AA vitalícias, sem reset por ACK/restart; no limite remove bytes e só observa. Legado sem orçamento conhecido não retransmite.
+
+Os três usos de `POC_OBSERVATION_TIMEOUT_MS` (15 min) são: preparação durável interrompida em `processing` sem bytes/hash, comprovadamente pré-envio, expira desde a criação com estorno; observação vencida desde `submittedAt` (ou criação histórica) fica `unknown`/reserva mantida; após o limite AA, espaça a nova observação. `POC_SIGNATURE_TIMEOUT_MS` (10 min) expira só espera durável por assinatura não recebida. Fila já assinada não é preparação interrompida nem espera por assinatura. Depois de possível envio, timeout não estorna: falha precisa ser atribuída e finalizada. Legado ambíguo permanece reservado/manual mesmo sem hash; `timeout` com estorno fictício é só simulado.
+
+O token é fixado por operação; mudar configuração não redireciona histórico. Candidato atual e histórico inconclusivo de bundle são privados e preservados em substituições/reinícios/migrações. Se as chaves originais do emissor faltarem temporariamente, restaure-as com o binding existente: recuperação autenticada retoma fase elegível, payloads e observação preservando clocks/proveniência, sem reviver envio legado. Token irrecuperável fica manual, sem liquidação, estorno ou transmissão automática.
+
+Antes de oferecer assinatura AA, os dois leitores corroboram chain ID, bytecode e seis decimais do token fixado; essa proveniência é privada e durável. Atestação antiga baseada só no primário exige revalidação. Trabalho já corroborado pode retransmitir durante indisponibilidade sem leituras redundantes; sem essa prova, o preflight valida nos dois antes do claim. Falha não gasta tentativa. Hashes de bundle são extraídos da resposta bruta sem depender de campos acessórios, e persistidos antes de aguardar confirmação; não recuperam dicas nunca capturadas. `submitted`/`unknown` continuam reservados e sem crédito até o checkpoint comum `safe`.
+
+Quando há fase salva, a recuperação a reutiliza. Bloqueio predecessor com token autenticado e hash durável específico da direção pode retomar observação mesmo se o token já tiver sido recuperado anteriormente e apenas o agendamento permanecer na sentinela. Preserva horários/tentativas; fase ambígua e falha legada sem atribuição ficam manuais, sem recriar assinatura ou estornar.
+
+Em um perfil de usuário novo, prepare também o CRS público usado pelo SDK ZK antes da apresentação. O cache de parâmetros públicos não contém segredos; não copie chaves privadas nem bancos para suprir esse preparo.
+
+O certificado de reserva autentica a captura assinada, protege os dados públicos e prova a relação privada vinculada ao `expected` previamente confiado. Não prova solvência, reservas bancárias, passivos completos, liquidação on-chain, identidade econômica, honestidade do servidor antes de assinar ou auditoria formal.
+
+#### Alvo explícito de reconciliação
+
+A reconciliação usa exatamente o mesmo perfil privado retido do lançamento e de todos os reinícios. Não carrega `.env` nem descobre o processo ativo:
+
+```sh
+npm run reconcile:onchain -- --profile "$PROFILE"
 ```
+
+PowerShell: `npm.cmd run reconcile:onchain -- --profile "$PROFILE"`. Não passe URLs com chave em argumentos nem projete valores.
+
+Exige caminho absoluto, identidade correspondente em `reservation_issuer`, binding SQLite `privy`, token não zero e conta vinculada. Retornos: **0** igualdade atribuível ao token selecionado nesse alvo; **1** divergência numérica; **2** perfil/configuração inválida, nenhuma conta comparável, histórico confirmado com token misto/indeterminado, valor indeterminado ou total da wallet não explicado pelo histórico. É uma comparação conservadora de ativo único, não contabilidade multiativo. Sem chave privada, alterações ou migrações. O relatório não prova qual servidor está ativo, liquidação ou solvência; divergência nunca autoriza ajuste de saldo.
+
+`npm run test:integration` continua somente leitura por padrão; `POC_INTEGRATION_WRITE=1` envia transações de teste e requer autorização separada.
 
 Para apresentar a PoC à equipe, siga o [roteiro de demonstração](roteiro-demo.md).
 
@@ -210,7 +258,8 @@ Para apresentar a PoC à equipe, siga o [roteiro de demonstração](roteiro-demo
 
 | Sintoma | Causa e solução |
 |---|---|
-| `diagnose:sepolia`: `chainId = 1` | A URL da Alchemy é da mainnet. Use a de **Sepolia** (`eth-sepolia`). |
+| `diagnose:sepolia`: chainId diferente de Sepolia | RPC A ou confirmação aponta para outra rede. Configure ambos para **Sepolia**; o diagnóstico identifica a fonte sem imprimir URL. |
+| Segundo RPC ausente/mesma origem/sem `safe`/indisponível | Preflight rejeita ausência/alias/não-HTTPS; diagnóstico rejeita chain/safe/checkpoint indisponíveis. Escolha fonte independente compatível e repita os dois checks. Não há fallback para uma fonte. |
 | `TREASURY_PRIVATE_KEY deve ter o formato 0x…` | Falta o prefixo `0x`, ou há aspas ou espaços. |
 | `forge: command not found` no WSL | O Foundry está em `~/.foundry/bin`, fora do PATH. Rode `source ~/.bashrc` ou use o script, que já procura lá. |
 | "Uma política de Controle de Aplicativo bloqueou este arquivo" | Smart App Control do Windows. Use o Foundry no WSL. |
@@ -228,8 +277,8 @@ contracts/            Mock USDC (Solidity, somente testnet)
 docs/                 arquitetura, integração (API), segurança, roadmap, validação e este guia
 scripts/
   dev/check-api.mjs           teste HTTP de ponta a ponta contra o servidor local
-  poc/preflight-poc.mjs       valida formato do .env (sem rede)
-  poc/sepolia-diagnostics.mjs valida rede, token, saldos e Pimlico (com rede)
+  poc/preflight-poc.mjs       mesmo validador do runtime, offline e sem valores
+  poc/sepolia-diagnostics.mjs ambos RPCs Sepolia/safe/checkpoint, token, saldos e bundler; somente leitura
   poc/deploy-mock-usdc.sh     deploy + mint do Mock USDC (Foundry)
 src/
   app/                  Next.js: página e rota da API (/api/[...path])
@@ -242,4 +291,4 @@ tests/                  espelha src/lib (domain, wallet, chain, server)
 data/                   SQLite local (ignorado pelo Git)
 ```
 
-O modo Privy usa `data/bridge-sepolia.sqlite` e verifica a rede, o bytecode e os decimais no boot. Para abrir um banco Privy anterior, configure `MB_DATABASE_PATH` para o arquivo existente. Bancos com dados de ambos os modos exigem reconciliação antes da migração.
+No Privy, o alvo é o `databasePath` absoluto do perfil privado retido; `MB_DATABASE_PATH` isolado não seleciona o alvo dos comandos pelo wrapper. Para abrir ou importar um banco anterior, siga o procedimento de identidade e binding em [Ambiente e modo dos comandos](#ambiente-e-modo-dos-comandos), preservando o perfil correspondente ou criando explicitamente um novo após o binding do destino importado. Dados ambíguos exigem reconciliação manual, não substituição pelo token da configuração atual.
